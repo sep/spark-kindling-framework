@@ -1245,6 +1245,10 @@ run.
 
 ### Streaming
 
+> The implementation plan for this section — the `foreachBatch` driver, how
+> it runs under Spark Connect, idle ticks, and replay safety against the
+> shipped engine — is `temporal_streaming_driver.md`.
+
 Streaming execution maintains open episode state and emits lifecycle events
 as data arrives. Streaming support is part of the product shape, not an
 optional someday add-on.
