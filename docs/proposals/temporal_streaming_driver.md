@@ -442,10 +442,27 @@ key-based merges, terminal real closures) but wasteful at scale.
   reads each driving entity's batch cursor
   (`WatermarkService.get_cursor(source_entity_id, <chain events pipe id>)`)
   and starts that source's stream from the next version.
-- **Stream → batch:** on a clean stop, write each source's last committed
-  stream offset back as the batch chain events pipe's cursor, and advance
-  the batch episodes pipe's cursor on `silver.events` to the table's
-  current version.
+- **Stream → batch:** on a clean stop, convert each source's last committed
+  stream offset into a batch cursor, and advance the batch episodes pipe's
+  cursor on `silver.events` to the table's current version. The two cursor
+  forms don't line up directly. A Delta batch cursor is a stringified table
+  version, and the next batch read starts at that version + 1
+  (`entity_provider_delta.py:2413`). A committed stream offset
+  (`reservoirVersion`, `index`, `isStartingVersion`) can stop partway
+  through a version, because a large commit splits across micro-batches.
+  It can also stop partway through the initial snapshot. Writing the raw
+  offset fails the `int()` conversion, and writing only its version can
+  skip that version's unread files. The handoff therefore writes the **last
+  fully consumed version**. When the offset sits at the start of a version
+  (`index = -1`), that is `reservoirVersion - 1`. When it sits partway
+  through a version, it is also `reservoirVersion - 1`, so the batch run
+  re-reads the partial version from the beginning and the key-based merges
+  absorb the rows already processed. When `isStartingVersion` is still true
+  (the stream never finished its initial snapshot), no cursor is written:
+  the batch run does a full initial load, which is correct but costly. The
+  recommended stop for a planned handoff is to run the query once with
+  `availableNow`, which drains to a version boundary and keeps the costly
+  cases rare.
 
 Both directions read or write cursors on the driver, never in the worker.
 Delta is the only source whose offsets map cleanly to watermark versions;
@@ -555,6 +572,11 @@ sub-second stateful tier, and per-trigger temporal metrics.
   second batch emits its boundaries without a query restart. Read through
   the default `current_view` conditions entity, so the base-table read plan
   is what's exercised.
+- **Handoff (Phase 2).** Stop a stream partway through a split version
+  (a commit larger than `maxFilesPerTrigger`) and partway through its
+  initial snapshot. Hand off to batch in each case, and assert the batch
+  run reads every unprocessed row and ends with the same tables as an
+  uninterrupted stream.
 - **Ticks (Phase 2).** With no new data, a tick-only trigger expires an
   open episode once `current_timestamp() - lateness` passes its expiry
   horizon, and emits the `.expired` determination event.
