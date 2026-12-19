@@ -243,7 +243,7 @@ At query start, the sink builder resolves a frozen, picklable
 |---|---|---|
 | base event definitions (envelope mapping, transform callables) | `TemporalEventRegistry` | registry is DI |
 | registry condition rules (predicate builders) | `TemporalConditionRegistry` (`chain.py:227`) | registry is DI |
-| conditions current view table reference | `TemporalEntityResolver` | resolver is DI; the *rows* are read per trigger |
+| conditions read plan: the base SCD2 table's name or path, access mode, and current-row column | `TemporalEntityResolver` → `CurrentViewEntityProvider` | resolver and providers are DI; the *rows* are read per trigger |
 | episode definitions | `TemporalEpisodeRegistry` | registry is DI |
 | `max_generations` | config (`chain.py:102`) | config is DI |
 | events and episodes merge functions | `prepare_batch_merge` | providers are DI |
@@ -257,15 +257,21 @@ module is not importable there. Generalize `generator_pickled_by_value`
 non-`__main__` module those callables come from for by-value pickling while
 the callback is serialized.
 
-**Table-sourced rules are read per trigger.** The callback reads the
-conditions current view from the micro-batch's own session
-(`batch_df.sparkSession`), validates the rows, and combines them with the
-plan's registry rules through `combine_condition_rules`, the shared check
-for cross-source id collisions and cycles. A rule ingested through
-`ingest_conditions` therefore takes effect at the next trigger without a
-restart. An invalid combination (a new table rule that closes a cycle with
-a registry rule) fails the trigger and the query, the same loud failure the
-batch driver gives, and the recovery manager's restart policy applies.
+**Table-sourced rules are read per trigger.** The conditions current view
+is virtual: `CurrentViewEntityProvider.read_entity` reads the base SCD2
+entity and filters its current-row column
+(`entity_provider_current_view.py:52`). There is no companion table to
+read in the worker. The plan therefore carries the base table's
+location and the filter, and the callback reproduces that read through
+the micro-batch's own session (`batch_df.sparkSession`) at the Delta
+version pinned for the batch (see "Pinning per batch"). It validates the
+rows and combines them with the plan's registry rules through
+`combine_condition_rules`, the shared check for cross-source id
+collisions and cycles. A rule ingested through `ingest_conditions`
+therefore takes effect at the next new batch without a restart. An
+invalid combination (a new table rule that closes a cycle with a registry
+rule) fails the trigger and the query, the same loud failure the batch
+driver gives, and the recovery manager's restart policy applies.
 
 **A fixed evaluation time is rejected.** `kindling.temporal.evaluation_time`
 pins the evaluation clock for a batch run. In a long-running query it would
@@ -279,26 +285,32 @@ For micro-batch `batch_df`, `batch_id`:
 
 1. Split `batch_df` into per-source frames (or none for a tick-only batch)
    and note whether a tick row is present.
-2. Read and validate table rules; combine with the plan's registry rules.
-3. Read prior episode state from the plan's episodes table reference
+2. Pin the batch: look up `batch_id` in the batch manifest, or record a new
+   entry (see "Pinning per batch"). The entry fixes the conditions base
+   table version and the evaluation instant for every attempt at this
+   batch.
+3. Read table rules at the pinned version, validate them, and combine them
+   with the plan's registry rules.
+4. Read prior episode state from the plan's episodes table reference
    through the batch session. The table is created at query start if absent,
    so this read never needs the existence probe `resolve_prior_episodes`
    performs.
-4. Choose the evaluation time: no override on a data trigger (the engine
-   falls back to the slice's max `event_ts`, `engine.py:316`); on a
-   tick-only trigger, `current_timestamp() - tick.lateness_seconds`.
-5. Call the extracted pure events computation (today's
+5. Use the pinned evaluation instant: none on a data trigger (the engine
+   falls back to the slice's max `event_ts`, `engine.py:316`, which is
+   deterministic for a replayed batch); on a tick-only trigger, the scalar
+   instant recorded in step 2, never a live `current_timestamp()`.
+6. Call the extracted pure events computation (today's
    `_chain_events_execute` body: base envelopes, condition passes and
    determination events to quiescence or `max_generations`) with the source
    frames, combined rules, priors and evaluation time. A tick-only trigger
    passes an empty base stratum, so only the determination pass over
    reconstructed priors runs. That pass is the expiration sweep.
-6. Merge the result into `silver.events` by `event_id`.
-7. Call the extracted pure episodes computation over the same in-memory
+7. Merge the result into `silver.events` by `event_id`.
+8. Call the extracted pure episodes computation over the same in-memory
    events frame and the same pre-revision priors, and merge into
    `silver.episodes` by `episode_id`.
 
-Step 7 reads the frame from step 5 rather than re-reading `silver.events`.
+Step 8 reads the frame from step 6 rather than re-reading `silver.events`.
 That keeps the batch chain's guarantee that determination events and
 episode rows derive from one slice and one pre-revision prior state
 (`chain.py:31-35`), with no watermark cursor in between. Under this
@@ -309,20 +321,50 @@ boundary.
 ### Replay and exactly-once
 
 `foreachBatch` is at-least-once: a micro-batch can re-run with the same
-`batch_id` after a failure. The callback is idempotent without
-`batch_id` bookkeeping:
+`batch_id` after a failure. Spark replays the same source offsets for that
+`batch_id`, so the slice is identical. Deterministic ids alone do not make
+the retry idempotent, though: the computation also depends on the rule set
+and, on tick triggers, the clock. If a table rule is disabled between an
+attempt that merged its boundary events and the retry, the retry's episodes
+no longer match the persisted events. If the tick clock advances, the retry
+can expire episodes the first attempt left open. So each batch pins both
+inputs before its first merge.
+
+#### Pinning per batch
+
+The stream pipe keeps a small Delta **batch manifest** under its checkpoint
+directory (`<checkpoint>/temporal_batches`), keyed by `batch_id`:
+
+| Column | Meaning |
+|---|---|
+| `batch_id` | the micro-batch id |
+| `conditions_version` | Delta version of the conditions base table read for this batch; null for a registry-only chain |
+| `evaluation_instant` | the scalar tick instant (`now() - tick.lateness_seconds`, computed once in the callback); null on data triggers |
+| `registry_rules_digest` | digest of the plan's registry rules, for diagnostics |
+
+The callback reads its `batch_id` row first. If the row is absent, it
+resolves the current conditions version and the instant, writes the row,
+and only then computes. Every attempt at the batch, before or after a
+restart, uses the recorded values, and both computations in an attempt use
+the same rule set and instant. A retry whose `registry_rules_digest` differs
+(the app was redeployed between attempts) logs a warning and proceeds with
+the new code, because registry rules are code, not data, and cannot be
+pinned to an old version. Old manifest rows past the checkpoint's retained
+batches can be pruned.
+
+With inputs pinned, the replay cases are:
 
 - Every id is deterministic: boundary events (`engine.py:112`),
   determination events (`engine.py:197`), episodes (`engine.py:425`) and
   synthetic end ids. Both writes are merges by those ids.
-- **Failure before step 6 or between 6 and 7:** `silver.episodes` is
+- **Failure before step 7 or between 7 and 8:** `silver.episodes` is
   unchanged, so the re-run sees the same priors and recomputes the same
   rows. Events re-merge onto themselves.
-- **Failure after step 7, before the checkpoint commit:** priors now include
+- **Failure after step 8, before the checkpoint commit:** priors now include
   this batch's revisions. An episode closed by a real end in this batch is
   terminal and is not reconstructed, so the re-run's episodes pass emits
   nothing for it and the persisted row keeps its state. The corrective
-  determination event for that closure was already written in step 6 of
+  determination event for that closure was already written in step 7 of
   the first attempt, because events are written first.
 
 The last point permits one optimization. The batch per-declaration
@@ -347,7 +389,7 @@ adds a `rate-micro-batch` source (`rowsPerBatch=1`) to the packed union
 under `__source = '__tick'`. Every trigger then has at least one row, so
 the callback runs at the trigger interval whether or not real data
 arrived. A trigger that carries real data ignores the tick row and uses the
-event-time horizon; a tick-only trigger runs the sweep in step 5.
+event-time horizon; a tick-only trigger runs the sweep in step 6.
 
 Why an in-query tick rather than a scheduled batch sweep beside the stream:
 a separate job would be a second writer to `silver.episodes` racing the
@@ -421,7 +463,7 @@ starting position and rely on idempotent reprocessing.
 | Evaluation time | parameter → config → slice max `event_ts` | slice max `event_ts`; tick-only: `current_timestamp() - lateness` | `current_timestamp()` (`temporal_lowering.py:579`) |
 | Expiry with zero arrivals | scheduler tick + explicit time | tick source (Phase 2) | each pipeline update |
 | Base transform contract | batch, slice-scoped | batch, slice-scoped (same) | streaming mode: Structured Streaming rules; batch mode: batch |
-| Rule changes | next run | next trigger | next update |
+| Rule changes | next run | next new batch (retries keep their pinned version) | next update |
 | Incrementality owner | watermark cursors on both hops | stream checkpoint; no events → episodes hop | platform |
 
 The evaluation-clock column is a real divergence: Lakeflow already
@@ -450,7 +492,8 @@ Connect-based compute), Fabric Runtime 2.0 and Synapse:
 2. Temporal: extract the pure events and episodes computations from
    `chain.py`; the batch chain pipes call them through the existing
    resolvers, with no behavior change.
-3. Temporal: `TemporalTriggerPlan`, the sink builder, source packing, the
+3. Temporal: `TemporalTriggerPlan` (including the conditions base-table
+   read plan), the sink builder, source packing, the batch manifest, the
    trigger body, `collapse_temporal_stream`, the generalized by-value
    pickling helper, and the start-time rejection of a fixed evaluation
    time.
@@ -490,9 +533,14 @@ sub-second stateful tier, and per-trigger temporal metrics.
 - **Replay.** Invoke the per-batch function twice with the same `batch_id`;
   then inject a failure between the events and episodes merges and re-run;
   then inject one after the episodes merge. Each sequence ends with the
-  same tables as a single clean run.
+  same tables as a single clean run. Repeat the failure cases with a table
+  rule disabled, and (Phase 2) with the clock advanced past an expiry,
+  between the failed attempt and the retry: the retry still reproduces the
+  first attempt's pinned result.
 - **Rules as data.** Ingest a new table rule between two micro-batches; the
-  second batch emits its boundaries without a query restart.
+  second batch emits its boundaries without a query restart. Read through
+  the default `current_view` conditions entity, so the base-table read plan
+  is what's exercised.
 - **Ticks (Phase 2).** With no new data, a tick-only trigger expires an
   open episode once `current_timestamp() - lateness` passes its expiry
   horizon, and emits the `.expired` determination event.
