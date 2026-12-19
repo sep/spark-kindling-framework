@@ -554,13 +554,23 @@ sub-second stateful tier, and per-trigger temporal metrics.
 
 **Integration (local Spark)**
 
-- **Driver parity.** The same events fed as N micro-batches through the
-  stream pipe (an `availableNow` trigger over a Delta source written in N
-  commits) and as one batch chain run produce identical `silver.events`
+- **Driver parity over matching slices.** Output depends on where slices
+  break: a late real end in a separate slice leaves an `.expired` event
+  beside the later `.closed` one, while a single batch that sees the end
+  immediately emits only `.closed`. Parity is therefore asserted between
+  the stream pipe over N micro-batches and the batch chain run N times over
+  the same N bounded slices. Both must produce identical `silver.events`
   and `silver.episodes`, excluding `ingested_at`, `created_at` and
-  `updated_at`. Cover: an episode spanning micro-batches, a late real end
+  `updated_at`. Force the boundaries: write the source as N single-file
+  commits, read with `maxFilesPerTrigger=1`, and assert from query progress
+  that the stream ran exactly N micro-batches with the expected rows in
+  each. Commit count alone doesn't fix the number of `availableNow`
+  callbacks. Cover: an episode spanning micro-batches, a late real end
   superseding an expiry, a higher-order condition over a determination
   event, and two driving sources.
+- **Slice independence.** For fixtures whose output does not depend on
+  slicing (every episode's start and end land in the same slice, and nothing
+  expires), the N-slice stream also matches one full batch run.
 - **Replay.** Invoke the per-batch function twice with the same `batch_id`;
   then inject a failure between the events and episodes merges and re-run;
   then inject one after the episodes merge. Each sequence ends with the
