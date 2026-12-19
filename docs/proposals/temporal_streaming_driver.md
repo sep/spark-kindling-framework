@@ -3,7 +3,8 @@
 **Status:** Proposed. No framework or extension code changes made yet.
 **Created:** 2026-12-19
 **Reviewed against:** `main` at `e5669e6` (post-0.14.3)
-**Tracking:** the "stateful streaming execution" item of
+**Tracking:** [issue #397](https://github.com/sep/spark-kindling-framework/issues/397),
+split out of the "stateful streaming execution" item of
 [issue #206](https://github.com/sep/spark-kindling-framework/issues/206)
 **Related:** `temporal_event_segmentation.md` ("Streaming" section: the
 design rationale this proposal implements), `temporal_lakeflow_execution_mode.md`
