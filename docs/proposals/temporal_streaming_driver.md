@@ -402,6 +402,20 @@ synthetic end with the same `episode_id`, and the corrective determination
 event is appended. `tick.lateness_seconds` trades that churn against
 expiry latency; set it to the sources' typical end-to-end lag.
 
+**Ticks depend on the engine not reopening synthetic closures (#399).**
+After a tick expires an episode, the next data trigger evaluates against
+its slice's max `event_ts`, which is often earlier than the tick instant.
+Today the engine recomputes reconstructed expired episodes against
+whatever horizon it is given, so that trigger writes the episode back as
+`open` while its `.expired` event stays in `silver.events`. This was
+reproduced on local Spark with `EpisodeRunner` directly. The batch driver
+already has the bug; ticks make the sequence routine. The fix belongs in the
+engine, not the driver: a reconstructed episode with a synthetic closure
+changes only when a real end pairs with it. That fix is a prerequisite for
+Phase 2. A persisted monotonic horizon was considered instead and rejected:
+it would need its own state per chain, and it would still let a batch run with an
+explicit earlier evaluation time regress the episode.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `kindling.temporal.streaming.tick.enabled` | `false` | Add the tick source |
@@ -501,9 +515,9 @@ Connect-based compute), Fabric Runtime 2.0 and Synapse:
    the shipped behavior), the extension README's "Not yet implemented"
    list, and a streaming section in `temporal_end_to_end.md`.
 
-**Phase 2 — ticks and handoff.** The tick source and its config keys; the
-batch ↔ stream cursor handoff; then the reconstruction-skip optimization,
-gated on the replay tests.
+**Phase 2 — ticks and handoff.** Requires the engine fix for #399 first.
+The tick source and its config keys; the batch ↔ stream cursor handoff;
+then the reconstruction-skip optimization, gated on the replay tests.
 
 **Phase 3 — demand-driven.** Late real-end grace windows (#206), the
 sub-second stateful tier, and per-trigger temporal metrics.
@@ -544,6 +558,10 @@ sub-second stateful tier, and per-trigger temporal metrics.
 - **Ticks (Phase 2).** With no new data, a tick-only trigger expires an
   open episode once `current_timestamp() - lateness` passes its expiry
   horizon, and emits the `.expired` determination event.
+- **Tick, then late data (Phase 2).** After a tick expires an episode, a
+  data trigger whose horizon is earlier than the tick instant (an unrelated
+  subject's late event) leaves the episode `expired`; a later real end for
+  the episode still closes it and appends the `.closed` event.
 
 **System**
 
