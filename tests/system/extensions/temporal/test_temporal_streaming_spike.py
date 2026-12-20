@@ -67,6 +67,13 @@ def test_temporal_streaming_spike(platform_client, app_packager, stdout_validato
             "table_catalog": os.getenv("KINDLING_DATABRICKS_RUNTIME_VOLUME_CATALOG", "medallion"),
             "table_schema": os.getenv("KINDLING_DATABRICKS_RUNTIME_VOLUME_SCHEMA", "default"),
         }
+    config_overrides = {"kindling": kindling_overrides}
+    # Slow pools (Synapse Small: ~150 s micro-batches) need an expiry longer
+    # than a batch, or m1 expires before its real end is processed.
+    if os.getenv("SPIKE_EXPIRES_AFTER_SECONDS"):
+        config_overrides["spike_expires_after_seconds"] = int(
+            os.environ["SPIKE_EXPIRES_AFTER_SECONDS"]
+        )
     job = client.create_job(
         job_name=f"systest-temporal-streaming-spike-{test_id}",
         job_config={
@@ -74,7 +81,7 @@ def test_temporal_streaming_spike(platform_client, app_packager, stdout_validato
             "app_name": app_name,
             "entry_point": "app.py",
             "test_id": test_id,
-            "config_overrides": {"kindling": kindling_overrides},
+            "config_overrides": config_overrides,
         },
     )
     job_id = job["job_id"]
