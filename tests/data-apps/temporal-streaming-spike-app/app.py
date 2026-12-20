@@ -300,7 +300,13 @@ def main():
                 "provider.access_mode": "catalog",
                 "provider.table_name": f"{qualified}.{prefix}_{leaf}",
             }
-        return {"provider_type": "delta", "provider.path": f"{table_root}/{prefix}/{leaf}"}
+        # Fabric defaults to catalog access, which ignores provider.path and
+        # derives a lakehouse-qualified name: force path-based storage access.
+        return {
+            "provider_type": "delta",
+            "provider.access_mode": "storage",
+            "provider.path": f"{table_root}/{prefix}/{leaf}",
+        }
 
     specs = {
         "source": ("spike.source", TELEMETRY_SCHEMA, ["machine_id", "reading_ts"]),
