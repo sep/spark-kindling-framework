@@ -255,7 +255,11 @@ builders — must survive cloudpickle into the Connect worker even when their
 module is not importable there. Generalize `generator_pickled_by_value`
 (`surrogate_keys.py:569`) into a helper that registers every non-Kindling,
 non-`__main__` module those callables come from for by-value pickling while
-the callback is serialized.
+the callback is serialized. The Spark Connect client serializes it inside
+`DataStreamWriter.foreachBatch()`, not at `start()`, so the registration
+wraps the `foreachBatch()` call, as `merge_as_stream` already does
+(`entity_provider_delta.py:2305`). The Phase 0 spike failed with
+`ModuleNotFoundError` when the registration wrapped `start()` instead.
 
 **Table-sourced rules are read per trigger.** The conditions current view
 is virtual: `CurrentViewEntityProvider.read_entity` reads the base SCD2
@@ -339,7 +343,7 @@ directory (`<checkpoint>/temporal_batches`), keyed by `batch_id`:
 |---|---|
 | `batch_id` | the micro-batch id |
 | `conditions_version` | Delta version of the conditions base table read for this batch; null for a registry-only chain |
-| `evaluation_instant` | the scalar tick instant (`now() - tick.lateness_seconds`, computed once in the callback); null on data triggers |
+| `evaluation_instant` | the scalar tick instant (wall-clock `now() - tick.lateness_seconds`, computed once in the callback, never the tick row's timestamp); null on data triggers |
 | `registry_rules_digest` | digest of the plan's registry rules, for diagnostics |
 
 The callback reads its `batch_id` row first. If the row is absent, it
@@ -391,6 +395,24 @@ the callback runs at the trigger interval whether or not real data
 arrived. A trigger that carries real data ignores the tick row and uses the
 event-time horizon; a tick-only trigger runs the sweep in step 6.
 
+The tick row only signals that a trigger fired; its `timestamp` is not a
+clock. `rate-micro-batch` stamps a row with `startTimestamp + batch_index ×
+advanceMillisPerBatch`, so it advances per batch, not per second. Whenever
+batches take longer than the trigger interval, it falls further behind wall-clock time. In the Phase 0
+spike, local batches took 5–19 s against a 3 s trigger and the tick
+timestamp fell 8–83 s behind. The evaluation instant is therefore the wall
+clock at the batch's first attempt, pinned in the batch manifest.
+
+**A tick writes only episodes whose state changes.** With an evaluation
+time set, `EpisodeRunner` re-emits every revisable episode, and one that is
+still open comes back as `open`, unchanged except for `updated_at`. Merged as is,
+every tick would rewrite every open episode, so write volume would grow with open episodes ×
+ticks. The spike showed it: each tick-only trigger rewrote the one open
+episode. On tick-only triggers the callback merges only rows whose
+`status`, `end_event_id` or `end_time` differ from the priors (in practice,
+new synthetic closures). Data triggers merge everything they emit, as the
+batch chain does.
+
 Why an in-query tick rather than a scheduled batch sweep beside the stream:
 a separate job would be a second writer to `silver.episodes` racing the
 stream's merges, which breaks the one-writer rule that the replay argument
@@ -405,21 +427,22 @@ expiry latency; set it to the sources' typical end-to-end lag.
 **Ticks depend on the engine not reopening synthetic closures (#399).**
 After a tick expires an episode, the next data trigger evaluates against
 its slice's max `event_ts`, which is often earlier than the tick instant.
-Today the engine recomputes reconstructed expired episodes against
-whatever horizon it is given, so that trigger writes the episode back as
-`open` while its `.expired` event stays in `silver.events`. This was
-reproduced on local Spark with `EpisodeRunner` directly. The batch driver
-already has the bug; ticks make the sequence routine. The fix belongs in the
-engine, not the driver: a reconstructed episode with a synthetic closure
-changes only when a real end pairs with it. That fix is a prerequisite for
-Phase 2. A persisted monotonic horizon was considered instead and rejected:
+The engine used to recompute reconstructed expired episodes against
+whatever horizon it was given, so that trigger wrote the episode back as
+`open` while its `.expired` event stayed in `silver.events`. The batch
+driver has the same bug; ticks make the sequence routine. The fix belongs in
+the engine, not the driver: a persisted synthetic closure changes only when
+a real end pairs with it. PR #400 makes that change, and Phase 2 requires
+it. The Phase 0 spike, which runs on that branch, expired an episode on a
+tick-only trigger. A later data trigger with an earlier horizon left the
+episode expired, and the episode's late real end then closed it. A persisted monotonic horizon was considered instead and rejected:
 it would need its own state per chain, and it would still let a batch run with an
 explicit earlier evaluation time regress the episode.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `kindling.temporal.streaming.tick.enabled` | `false` | Add the tick source |
-| `kindling.temporal.streaming.tick.lateness_seconds` | `0` | Subtracted from `current_timestamp()` on tick-only triggers |
+| `kindling.temporal.streaming.tick.lateness_seconds` | `0` | Subtracted from the wall-clock instant pinned for a tick-only trigger |
 
 Ticks fire at the trigger interval. A tick interval longer than the
 trigger interval is an open question. The `availableNow` trigger exists to
@@ -505,7 +528,11 @@ question, not a decision this proposal makes.
 ## Implementation plan
 
 **Phase 0 — spike (no merge).** Verify on Databricks (classic and
-Connect-based compute), Fabric Runtime 2.0 and Synapse:
+Connect-based compute), Fabric Runtime 2.0 and Synapse. The local half
+passes on classic Spark 3.5 and local Spark 4 Connect: branch
+`spike/temporal-streaming-phase0`, with results on #397. That run produced
+the by-value, tick-clock and tick write-amplification rules above. The
+platform half is pending.
 
 - a `rate-micro-batch` source unioned with one or more Delta streaming
   sources in one query;
@@ -533,7 +560,8 @@ Connect-based compute), Fabric Runtime 2.0 and Synapse:
    list, and a streaming section in `temporal_end_to_end.md`.
 
 **Phase 2 — ticks and handoff.** Requires the engine fix for #399 first.
-The tick source and its config keys; the batch ↔ stream cursor handoff;
+The tick source and its config keys, with the change-only merge on
+tick-only triggers; the batch ↔ stream cursor handoff;
 then the reconstruction-skip optimization, gated on the replay tests.
 
 **Phase 3 — demand-driven.** Late real-end grace windows (#206), the
@@ -588,8 +616,10 @@ sub-second stateful tier, and per-trigger temporal metrics.
   run reads every unprocessed row and ends with the same tables as an
   uninterrupted stream.
 - **Ticks (Phase 2).** With no new data, a tick-only trigger expires an
-  open episode once `current_timestamp() - lateness` passes its expiry
-  horizon, and emits the `.expired` determination event.
+  open episode once the pinned wall-clock instant minus lateness passes its
+  expiry horizon, and emits the `.expired` determination event. Tick-only
+  triggers before that leave the open episode's row untouched
+  (`updated_at` unchanged).
 - **Tick, then late data (Phase 2).** After a tick expires an episode, a
   data trigger whose horizon is earlier than the tick instant (an unrelated
   subject's late event) leaves the episode `expired`; a later real end for
