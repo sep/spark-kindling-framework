@@ -185,6 +185,11 @@ class EpisodeRunner:
             # time this pipe runs; reconstruct episodes whose real end is in
             # this batch so the corrective determination event still fires.
             reconstruct_batch_closed=True,
+            # For the same reason prior state can already hold the synthetic
+            # closure this batch produces; it must still emit its event. An
+            # earlier horizon only recomputes "open", which emits nothing, and
+            # a repeat closure re-emits the same deterministic event_id.
+            keep_synthetic_closures=True,
         ).filter(F.col("status").isin("closed", "expired", "invalidated"))
         determination_event = episode.determination_event or f"{episode.episodeid}.closed"
         expiration_event = episode.expiration_event or f"{episode.episodeid}.expired"
@@ -267,6 +272,7 @@ class EpisodeRunner:
         evaluation_time=None,
         existing_episodes_df=None,
         reconstruct_batch_closed=False,
+        keep_synthetic_closures=False,
     ):
         from pyspark.sql import functions as F
         from pyspark.sql.window import Window
@@ -336,25 +342,22 @@ class EpisodeRunner:
                 F.lit(evaluation_time).cast("timestamp"),
             )
         # A persisted start with no new end event carries no new information
-        # when either it was reconstructed and there is no evaluation time,
-        # or the persisted episode already has a synthetic closure (expired, or
-        # invalidated past max duration). The earliest synthetic boundary is
-        # terminal until a real end supersedes it, so recomputing it against
-        # this run's horizon could only repeat it or, with a horizon before
-        # the synthetic end, regress it to "open" while its determination
-        # event stays in the events table.
-        paired = paired.filter(
-            ~(
-                F.col("end.event_id").isNull()
-                & (
-                    (
-                        F.col("start.__temporal_reconstructed_start")
-                        & F.col("__temporal_evaluation_time").isNull()
-                    )
-                    | F.col("start.__temporal_synthetic_closure")
-                )
-            )
+        # when it was reconstructed and there is no evaluation time; emitting
+        # it would recompute the episode as merely "open".
+        no_new_information = (
+            F.col("start.__temporal_reconstructed_start")
+            & F.col("__temporal_evaluation_time").isNull()
         )
+        if not keep_synthetic_closures:
+            # Nor when the persisted episode already has a synthetic closure
+            # (expired, or invalidated past max duration). The earliest
+            # synthetic boundary is terminal until a real end supersedes it,
+            # so recomputing it against this run's horizon could only repeat
+            # it or, with a horizon before the synthetic end, regress the
+            # episode row to "open" while its determination event stays in
+            # the events table.
+            no_new_information = no_new_information | F.col("start.__temporal_synthetic_closure")
+        paired = paired.filter(~(F.col("end.event_id").isNull() & no_new_information))
 
         expiration_time = F.lit(None).cast("timestamp")
         if episode.expires_after_seconds is not None:

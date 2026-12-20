@@ -914,6 +914,58 @@ def test_episode_runner_keeps_synthetic_closure_across_earlier_horizon(
 
 
 @pytest.mark.requires_spark
+@pytest.mark.parametrize(
+    "limits, emitted_event",
+    [
+        ({"expires_after_seconds": 300}, "episode.temperature_high_active.expired"),
+        ({"max_duration_seconds": 300}, "episode.temperature_high_active.invalidated"),
+    ],
+)
+def test_determination_pipe_emits_closure_its_episode_pipe_just_persisted(
+    spark, limits, emitted_event
+):
+    """Per-declaration lowering runs the episode pipe first, so the
+    determination pipe's prior state already holds this batch's synthetic
+    closure; its event must still be emitted (gh#399 review)."""
+    from kindling_ext_temporal import (
+        ConditionEngineRunner,
+        EpisodeMetadata,
+        TemporalPipeTranslator,
+    )
+
+    observed_at = datetime(2026, 7, 14, 12, 0, 0)
+    episode = EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        subject_type="machine",
+        **limits,
+    )
+    boundaries = ConditionEngineRunner().execute(_unclosed_events_df(spark), _conditions_df(spark))
+    evaluation_time = observed_at + timedelta(minutes=10)
+
+    episodes = TemporalPipeTranslator.episode_execute(episode)(
+        silver_events=boundaries,
+        temporal_evaluation_time=evaluation_time,
+        silver_episodes=None,
+    )
+    persisted = spark.createDataFrame(episodes.collect(), episodes.schema)
+    assert persisted.collect()[0].end_event_synthetic is True
+
+    events = TemporalPipeTranslator.episode_determination_event_execute(episode)(
+        silver_events=boundaries,
+        temporal_evaluation_time=evaluation_time,
+        silver_episodes=persisted,
+    ).collect()
+
+    assert [e.event_type for e in events] == [emitted_event]
+    assert events[0].correlation_id == persisted.collect()[0].episode_id
+
+
+@pytest.mark.requires_spark
 def test_episode_runner_late_real_end_supersedes_synthetic_closure_under_earlier_horizon(spark):
     """gh#399: the no-reopen rule must not block a real end that arrives late."""
     from kindling_ext_temporal import (
