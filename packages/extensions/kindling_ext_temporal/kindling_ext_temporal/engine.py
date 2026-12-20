@@ -283,28 +283,29 @@ class EpisodeRunner:
             starts = starts.filter(F.col("subject_type") == F.lit(episode.subject_type))
             ends = ends.filter(F.col("subject_type") == F.lit(episode.subject_type))
 
-        starts = starts.withColumn("__temporal_reconstructed_start", F.lit(False))
-        if existing_episodes_df is None:
-            starts = starts.withColumn("__temporal_synthetic_closure", F.lit(False))
-        else:
+        starts = starts.withColumns(
+            {
+                "__temporal_reconstructed_start": F.lit(False),
+                "__temporal_synthetic_closure": F.lit(False),
+            }
+        )
+        if existing_episodes_df is not None:
             persisted = EpisodeRunner._reconstruct_start_boundaries(
                 existing_episodes_df,
                 episode,
                 batch_events_df=events_df if reconstruct_batch_closed else None,
             ).dropDuplicates(["event_id"])
-            # A replayed start keeps its persisted synthetic closure too, so a
-            # re-run slice cannot recompute it against an earlier horizon.
-            closures = persisted.filter(F.col("__temporal_synthetic_closure")).select(
-                "event_id", F.lit(True).alias("__temporal_persisted_closure")
-            )
-            starts = (
-                starts.join(closures, on="event_id", how="left")
-                .withColumn(
-                    "__temporal_synthetic_closure",
-                    F.coalesce(F.col("__temporal_persisted_closure"), F.lit(False)),
+            if not keep_synthetic_closures:
+                # A replayed start of a persisted synthetic closure (a re-run
+                # slice) is replaced by its reconstructed row, which carries
+                # the closure flag, so it cannot be recomputed against an
+                # earlier horizon. An anti-join keeps the plan shallow: Spark
+                # Connect rejects deeply nested plans.
+                starts = starts.join(
+                    persisted.filter(F.col("__temporal_synthetic_closure")).select("event_id"),
+                    on="event_id",
+                    how="left_anti",
                 )
-                .drop("__temporal_persisted_closure")
-            )
             reconstructed = persisted.join(
                 starts.select("event_id"), on="event_id", how="left_anti"
             )
