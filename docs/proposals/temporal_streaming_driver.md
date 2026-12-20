@@ -400,7 +400,8 @@ clock. `rate-micro-batch` stamps a row with `startTimestamp + batch_index ×
 advanceMillisPerBatch`, so it advances per batch, not per second. Whenever
 batches take longer than the trigger interval, it falls further behind wall-clock time. In the Phase 0
 spike, local batches took 5–19 s against a 3 s trigger and the tick
-timestamp fell 8–83 s behind. The evaluation instant is therefore the wall
+timestamp fell 8–83 s behind. On the platforms, with a 5 s trigger, it fell
+up to 77 s behind on Databricks, 72 s on Fabric and 468 s on Synapse. The evaluation instant is therefore the wall
 clock at the batch's first attempt, pinned in the batch manifest.
 
 **A tick writes only episodes whose state changes.** With an evaluation
@@ -423,6 +424,17 @@ The contract already handles that case: a late real end supersedes a
 synthetic end with the same `episode_id`, and the corrective determination
 event is appended. `tick.lateness_seconds` trades that churn against
 expiry latency; set it to the sources' typical end-to-end lag.
+
+**Expiry windows must be longer than a micro-batch.** A real end that is
+in flight waits at least one batch before the driver sees it, so the
+expiry window must cover the sources' lag plus a batch duration. On
+Synapse's Small pool, spike batches took 122–158 s against a 90 s
+`expires_after_seconds`. The first tick-only trigger expired both open episodes,
+including one whose real end arrived in the next batch. The late end
+superseded the expiry as designed, but every such episode costs a
+`.expired` event and a corrective `.closed` event. With a 420 s window the
+same scenario ran clean. The driver should log a warning when a batch takes
+longer than the shortest `expires_after_seconds` among the chain's declarations.
 
 **Ticks depend on the engine not reopening synthetic closures (#399).**
 After a tick expires an episode, the next data trigger evaluates against
@@ -532,7 +544,14 @@ Connect-based compute), Fabric Runtime 2.0 and Synapse. The local half
 passes on classic Spark 3.5 and local Spark 4 Connect: branch
 `spike/temporal-streaming-phase0`, with results on #397. That run produced
 the by-value, tick-clock and tick write-amplification rules above. The
-platform half is pending.
+platform half passes all 11 checks on Databricks with Unity Catalog
+(standard access mode, Spark 4.0 over Connect), Fabric Runtime 2.0 (Spark
+4.1) and Synapse (Spark 3.5). Databricks classic compute was not run.
+Results are on #397. On Databricks the callback ran in a separate Python
+worker and could not import the app module without by-value registration.
+On Fabric and Synapse it ran in the driver process. `localCheckpoint`
+worked everywhere, so the `persist()` fallback was never used. Synapse
+added the expiry-sizing rule above.
 
 - a `rate-micro-batch` source unioned with one or more Delta streaming
   sources in one query;
