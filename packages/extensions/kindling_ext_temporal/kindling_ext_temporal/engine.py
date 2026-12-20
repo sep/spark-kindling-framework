@@ -278,15 +278,29 @@ class EpisodeRunner:
             ends = ends.filter(F.col("subject_type") == F.lit(episode.subject_type))
 
         starts = starts.withColumn("__temporal_reconstructed_start", F.lit(False))
-        if existing_episodes_df is not None:
-            reconstructed = (
-                EpisodeRunner._reconstruct_start_boundaries(
-                    existing_episodes_df,
-                    episode,
-                    batch_events_df=events_df if reconstruct_batch_closed else None,
+        if existing_episodes_df is None:
+            starts = starts.withColumn("__temporal_synthetic_closure", F.lit(False))
+        else:
+            persisted = EpisodeRunner._reconstruct_start_boundaries(
+                existing_episodes_df,
+                episode,
+                batch_events_df=events_df if reconstruct_batch_closed else None,
+            ).dropDuplicates(["event_id"])
+            # A replayed start keeps its persisted synthetic closure too, so a
+            # re-run slice cannot recompute it against an earlier horizon.
+            closures = persisted.filter(F.col("__temporal_synthetic_closure")).select(
+                "event_id", F.lit(True).alias("__temporal_persisted_closure")
+            )
+            starts = (
+                starts.join(closures, on="event_id", how="left")
+                .withColumn(
+                    "__temporal_synthetic_closure",
+                    F.coalesce(F.col("__temporal_persisted_closure"), F.lit(False)),
                 )
-                .dropDuplicates(["event_id"])
-                .join(starts.select("event_id"), on="event_id", how="left_anti")
+                .drop("__temporal_persisted_closure")
+            )
+            reconstructed = persisted.join(
+                starts.select("event_id"), on="event_id", how="left_anti"
             )
             # allowMissingColumns: the driving events frame can carry
             # incremental-read bookkeeping columns (SourceVersion,
@@ -321,14 +335,24 @@ class EpisodeRunner:
                 "__temporal_evaluation_time",
                 F.lit(evaluation_time).cast("timestamp"),
             )
-        # A reconstructed start with no new end event and no evaluation time
-        # carries no new information; emitting it would recompute the
-        # persisted episode as merely "open" and regress its lifecycle state.
+        # A persisted start with no new end event carries no new information
+        # when either it was reconstructed and there is no evaluation time,
+        # or the persisted episode already has a synthetic closure (expired, or
+        # invalidated past max duration). The earliest synthetic boundary is
+        # terminal until a real end supersedes it, so recomputing it against
+        # this run's horizon could only repeat it or, with a horizon before
+        # the synthetic end, regress it to "open" while its determination
+        # event stays in the events table.
         paired = paired.filter(
             ~(
-                F.col("start.__temporal_reconstructed_start")
-                & F.col("end.event_id").isNull()
-                & F.col("__temporal_evaluation_time").isNull()
+                F.col("end.event_id").isNull()
+                & (
+                    (
+                        F.col("start.__temporal_reconstructed_start")
+                        & F.col("__temporal_evaluation_time").isNull()
+                    )
+                    | F.col("start.__temporal_synthetic_closure")
+                )
             )
         )
 
@@ -458,6 +482,10 @@ class EpisodeRunner:
         late-end revision would otherwise be terminal by the time its
         corrective determination event should be emitted. Deterministic
         determination event ids keep the re-emit idempotent.
+
+        Each row carries ``__temporal_synthetic_closure``: true for an episode
+        already closed synthetically (expired, or invalidated past max
+        duration), which only a real end may revise.
         """
         from pyspark.sql import functions as F
 
@@ -486,6 +514,10 @@ class EpisodeRunner:
         else:
             start_generation = F.lit(1)
 
+        synthetic_closure = (F.col("status") == F.lit("expired")) | (
+            (F.col("status") == F.lit("invalidated"))
+            & F.coalesce(F.col("end_event_synthetic"), F.lit(False))
+        )
         string_map = "map<string,string>"
         return revisable.select(
             F.col("start_event_id").alias("event_id"),
@@ -500,6 +532,7 @@ class EpisodeRunner:
             F.lit(None).cast(string_map).alias("payload"),
             F.lit(None).cast(string_map).alias("attributes"),
             F.current_timestamp().alias("ingested_at"),
+            synthetic_closure.alias("__temporal_synthetic_closure"),
         )
 
     @staticmethod

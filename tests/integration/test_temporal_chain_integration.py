@@ -513,6 +513,44 @@ def test_chain_cross_run_revision_with_prior_state(spark, temporal_graph):
     assert "episode.temperature_high_active.closed" in types_2
 
 
+def test_chain_late_run_with_earlier_horizon_keeps_expired_episode(spark, temporal_graph):
+    """gh#399: a run carrying only another subject's late event, with no
+    evaluation time, must not reopen the episode run 1 expired."""
+    pipe_registry, chain_pipe_ids = temporal_graph
+    chain_events_pipe = pipe_registry.get_pipe_definition(chain_pipe_ids[0])
+    chain_episodes_pipe = pipe_registry.get_pipe_definition(chain_pipe_ids[1])
+    conditions = _conditions_df(spark)
+
+    events_1 = chain_events_pipe.execute(
+        bronze_telemetry=_telemetry_run1(spark),
+        silver_conditions_current=conditions,
+        temporal_evaluation_time=EVAL_RUN1,
+        silver_episodes=None,
+    )
+    episodes_1 = chain_episodes_pipe.execute(
+        silver_events=events_1, temporal_evaluation_time=EVAL_RUN1, silver_episodes=None
+    )
+    late_1 = [r for r in episodes_1.collect() if r.subject_id == "machine-late"]
+    assert len(late_1) == 1 and late_1[0].status == "expired"
+
+    # 12:01, before machine-late's 12:05 expiry, and enters no condition.
+    late_other = spark.createDataFrame(
+        [("machine-other", datetime(2026, 7, 14, 12, 1, 0), 85.0)], TELEMETRY_COLUMNS
+    )
+    events_2 = chain_events_pipe.execute(
+        bronze_telemetry=late_other,
+        silver_conditions_current=conditions,
+        temporal_evaluation_time=None,
+        silver_episodes=episodes_1,
+    )
+    episodes_2 = chain_episodes_pipe.execute(
+        silver_events=events_2, temporal_evaluation_time=None, silver_episodes=episodes_1
+    )
+
+    assert [r for r in episodes_2.collect() if r.subject_id == "machine-late"] == []
+    assert [r for r in events_2.collect() if r.subject_id == "machine-late"] == []
+
+
 # --- gh#222: registry-declared temporal conditions in the chain lowering -----
 
 
