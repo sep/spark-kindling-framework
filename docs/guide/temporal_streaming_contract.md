@@ -6,7 +6,8 @@ open-episode state, late events, synthetic boundaries, and closure. This
 documents the behavior of the implemented bounded engine and states, where
 relevant, what the planned streaming driver adds — streaming *execution* is
 not yet implemented; per the proposal it is a `foreachBatch` driver around
-this same engine, not a second implementation.
+this same engine, not a second implementation. Its design is
+[temporal_streaming_driver.md](../proposals/temporal_streaming_driver.md).
 
 ## One engine, two drivers
 
