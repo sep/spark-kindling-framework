@@ -141,9 +141,9 @@ Provider entity operations (`read_entity`, `merge_to_entity`, …) are traced
 automatically at the `EntityProviderRegistry` chokepoint — do not add
 per-provider spans for them. Hot loops never produce spans: streaming
 micro-batches are span *events* on the long-lived query span
-(`kindling.streaming`/`query`), and `DeltaEntityProvider._merge_batch`
-deliberately bypasses the per-instance op wrapper via
-`type(self).merge_to_entity(self, ...)`.
+(`kindling.streaming`/`query`), and the per-batch merge
+(`DeltaBatchMerge`, from `DeltaEntityProvider.prepare_batch_merge`) holds no
+provider instance, so the per-instance op wrapper never applies to it.
 
 ### Core Components
 

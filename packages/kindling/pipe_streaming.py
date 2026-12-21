@@ -151,6 +151,12 @@ class SimplePipeStreamStarter(PipeStreamStarter):
                 "(dataset.kind='derived') and cannot be a streaming sink"
             )
 
+        checkpoint_location = f"{base_chkpt_path}/{pipe.pipeid}"
+        if getattr(pipe, "stream_sink_builder", None) is not None:
+            return self._start_custom_sink(
+                pipe, transformed_stream, output_entity, checkpoint_location, options
+            )
+
         # Sink write mode: merge (per micro-batch upsert honoring the
         # entity's SCD1/SCD2 semantics), insert (per micro-batch
         # insert-if-absent) vs append. Mirrors the batch persist
@@ -249,12 +255,12 @@ class SimplePipeStreamStarter(PipeStreamStarter):
             return output_provider.merge_as_stream(
                 transformed_stream,
                 output_entity,
-                f"{base_chkpt_path}/{pipe.pipeid}",
+                checkpoint_location,
                 options=merge_options,
             )
 
         stream_handle = output_provider.append_as_stream(
-            transformed_stream, output_entity, f"{base_chkpt_path}/{pipe.pipeid}"
+            transformed_stream, output_entity, checkpoint_location
         )
         output_table = output_entity.tags.get("provider.table_name")
         output_path = output_entity.tags.get("provider.path")
@@ -281,3 +287,56 @@ class SimplePipeStreamStarter(PipeStreamStarter):
 
         # Providers may choose to start the stream internally and return a StreamingQuery.
         return stream_handle
+
+    def _start_custom_sink(
+        self, pipe, transformed_stream, output_entity, checkpoint_location, options
+    ) -> object:
+        """Start a pipe whose ``stream_sink_builder`` owns the sink.
+
+        The builder runs here, on the driver, with the DI container
+        available. It receives the pipe, its output entity, the checkpoint
+        location and the recognized streaming options, and returns the
+        ``foreachBatch`` callback. That callback must be picklable and must
+        not touch DI: under Spark Connect it runs in an isolated worker that
+        never bootstrapped the framework (see ``DeltaBatchMerge``). If the
+        callback has a ``pickled_by_value()`` method, ``foreachBatch()`` is
+        called inside the context manager it returns, because Spark Connect
+        serializes the callback there.
+
+        The builder owns everything about the write: destination creation,
+        write mode, surrogate keys and provenance. None of the provider
+        sink steps below apply to it. Driving and reference reads, the
+        provenance drop on inputs and the derived-sink guard have already
+        run.
+        """
+        from contextlib import nullcontext
+
+        sink_options = {key: options[key] for key in ("trigger", "query_name") if key in options}
+        batch_fn = pipe.stream_sink_builder(
+            pipe=pipe,
+            output_entity=output_entity,
+            checkpoint_location=checkpoint_location,
+            options=sink_options,
+        )
+        if not callable(batch_fn):
+            raise TypeError(
+                f"Streaming pipe '{pipe.pipeid}': stream_sink_builder must return "
+                f"a foreachBatch callable, got {type(batch_fn).__name__}"
+            )
+        self.logger.info(f"Streaming pipe '{pipe.pipeid}' -> custom sink from stream_sink_builder")
+
+        pickled_by_value = getattr(batch_fn, "pickled_by_value", None)
+        pickling = pickled_by_value() if callable(pickled_by_value) else nullcontext()
+        with pickling:
+            writer = (
+                transformed_stream.writeStream.outputMode("update")
+                .option("checkpointLocation", checkpoint_location)
+                .foreachBatch(batch_fn)
+            )
+        trigger = sink_options.get("trigger")
+        if trigger:
+            writer = writer.trigger(**trigger)
+        query_name = sink_options.get("query_name")
+        if query_name:
+            writer = writer.queryName(query_name)
+        return writer.start()

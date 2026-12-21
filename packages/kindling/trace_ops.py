@@ -68,6 +68,8 @@ TRACED_PROVIDER_OPS = (
     "ensure_destination",
     "append_as_stream",
     "merge_as_stream",
+    "prepare_batch_merge",
+    "prepare_batch_read",
 )
 UNTRACED_PROVIDER_OPS = (
     "check_entity_exists",
@@ -198,8 +200,8 @@ def wrap_provider_ops(instance, trace_provider, provider_type: str):
 
     Idempotent (marker attribute); returns the same object. Streaming ops
     span only the stream *setup* call — the query they return runs on after
-    the span closes, and per-micro-batch work must never produce spans (see
-    DeltaEntityProvider._merge_batch's deliberate wrapper bypass).
+    the span closes, and per-micro-batch work must never produce spans (the per-batch merge,
+    DeltaBatchMerge, holds no provider instance, so no wrapper applies).
     """
     if getattr(instance, _WRAP_MARKER, False):
         return instance

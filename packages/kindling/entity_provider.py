@@ -18,7 +18,7 @@ Examples:
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from pyspark.sql import DataFrame
 from pyspark.sql.streaming import DataStreamWriter, StreamingQuery
@@ -352,6 +352,68 @@ class StreamMergeableEntityProvider(ABC):
         pass
 
 
+class BatchMergePreparableEntityProvider(ABC):
+    """
+    Optional interface for providers that can hand out a self-contained,
+    per-batch merge function for an entity.
+
+    ``prepare_batch_merge`` resolves everything the merge needs on the
+    driver (table location, merge strategy, merge condition, surrogate-key
+    plan, schema-drift policy) and returns a picklable callable that merges
+    one bounded DataFrame into the entity using only those resolved values
+    and the DataFrame's own session. The callable never touches the DI
+    container, so it can run inside a Spark Connect ``foreachBatch`` worker,
+    which never bootstraps the framework.
+
+    This is the building block of ``merge_as_stream``. A pipe whose sink
+    writes several entities from one micro-batch (a ``stream_sink_builder``)
+    prepares one merge per entity and calls them from its own callback.
+    """
+
+    @abstractmethod
+    def prepare_batch_merge(self, entity_metadata: EntityMetadata) -> Callable[[DataFrame], None]:
+        """
+        Resolve a merge into ``entity_metadata`` and return the per-batch
+        function.
+
+        Args:
+            entity_metadata: The destination entity; its merge/business keys
+                define the match condition. The destination is created when
+                it does not exist yet.
+
+        Returns:
+            A picklable callable taking one bounded DataFrame. It applies the
+            same merge semantics as the provider's batch ``merge_to_entity``
+            but emits no per-merge signals or spans.
+        """
+        pass
+
+
+class BatchReadPreparableEntityProvider(ABC):
+    """
+    Optional interface for providers that can hand out a self-contained
+    reader for an entity, the read-side counterpart of
+    ``BatchMergePreparableEntityProvider``.
+
+    ``prepare_batch_read`` resolves the entity's location on the driver and
+    returns a picklable handle that reads it through a session the caller
+    supplies (in a ``foreachBatch`` callback, ``batch_df.sparkSession``),
+    optionally at a pinned table version. The handle never touches the DI
+    container.
+    """
+
+    @abstractmethod
+    def prepare_batch_read(self, entity_metadata: EntityMetadata) -> Any:
+        """
+        Resolve a read of ``entity_metadata`` and return the handle.
+
+        Returns:
+            A picklable object with ``current_version(spark) -> int`` and
+            ``read(spark, version=None) -> DataFrame``.
+        """
+        pass
+
+
 class ReplaceWritableEntityProvider(ABC):
     """
     Optional interface for providers that can atomically replace an entity's
@@ -476,6 +538,16 @@ def is_stream_writable(provider: BaseEntityProvider) -> bool:
 def is_stream_mergeable(provider: BaseEntityProvider) -> bool:
     """Check if provider supports streaming merges."""
     return isinstance(provider, StreamMergeableEntityProvider)
+
+
+def is_batch_merge_preparable(provider: BaseEntityProvider) -> bool:
+    """Check if provider can prepare a DI-free per-batch merge function."""
+    return isinstance(provider, BatchMergePreparableEntityProvider)
+
+
+def is_batch_read_preparable(provider: BaseEntityProvider) -> bool:
+    """Check if provider can prepare a DI-free reader for an entity."""
+    return isinstance(provider, BatchReadPreparableEntityProvider)
 
 
 def is_replace_writable(provider: BaseEntityProvider) -> bool:

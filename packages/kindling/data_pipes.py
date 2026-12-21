@@ -41,6 +41,12 @@ class PipeMetadata:
     output_type: str
     use_watermark: bool = False
     driving_entity_ids: Optional[List[str]] = None
+    # Streaming only. When set, the streaming starter hands the pipe's
+    # transformed stream to a foreachBatch callback this builder returns,
+    # instead of merging or appending it into ``output_entity_id``. For sinks
+    # that are not one provider's merge or append (fan-out writes, sinks
+    # needing a per-batch transaction). See SimplePipeStreamStarter.
+    stream_sink_builder: Optional[Callable[..., Callable[[Any, int], None]]] = None
 
     def __post_init__(self):
         _validate_driving_entity_ids(
@@ -416,7 +422,7 @@ class DataPipesManager(DataPipesRegistry):
     # Identity and the execute callable are never config-overridable; every
     # other PipeMetadata field is, so new fields become overridable without
     # code changes here.
-    _NON_OVERRIDABLE_FIELDS = ("pipeid", "execute")
+    _NON_OVERRIDABLE_FIELDS = ("pipeid", "execute", "stream_sink_builder")
 
     @inject
     def __init__(self, lp: PythonLoggerProvider):
