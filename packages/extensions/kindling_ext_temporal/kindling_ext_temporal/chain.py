@@ -54,6 +54,7 @@ watermarked independently, and the chain body projects each base event's
 envelope from its own source frame before unioning the base stratum.
 """
 
+import threading
 from functools import reduce
 from typing import Any, Dict, List
 
@@ -83,16 +84,36 @@ def chain_episodes_pipe_id(chainid: str) -> str:
     return f"{CHAIN_EPISODES_PIPE_PREFIX}{chainid}"
 
 
+_CONSTRAINT_PROPAGATION = "spark.sql.constraintPropagation.enabled"
+_CHECKPOINT_CONF_LOCK = threading.Lock()
+
+
 def _checkpoint(df):
     """Materialize a stratum so multi-consumer reuse doesn't recompute it.
 
     ``localCheckpoint`` also truncates lineage, keeping plans bounded as
     generations stack; executor-local storage is job-scoped so nothing
     needs explicit cleanup.
+
+    Constraint propagation is off for the checkpoint call only (#411). A
+    checkpoint's ``LogicalRDD`` carries its origin plan's constraints, and
+    Spark (3.5 and 4.0) can rewrite them onto the new output with attribute
+    references the checkpoint does not output. The next ``Union`` over such
+    a stratum then fails in ``rewriteConstraints`` with ``key not found``.
+    With propagation off while the checkpoint is taken it carries none; it
+    is back on for everything downstream, merges included. The lock keeps
+    concurrent checkpoints from restoring each other's value.
     """
     if not hasattr(df, "localCheckpoint"):  # pragma: no cover - exotic runtimes
         return df.persist()
-    return df.localCheckpoint(eager=True)
+    conf = df.sparkSession.conf
+    with _CHECKPOINT_CONF_LOCK:
+        previous = conf.get(_CONSTRAINT_PROPAGATION, "true")
+        conf.set(_CONSTRAINT_PROPAGATION, "false")
+        try:
+            return df.localCheckpoint(eager=True)
+        finally:
+            conf.set(_CONSTRAINT_PROPAGATION, previous)
 
 
 def _union(frames):

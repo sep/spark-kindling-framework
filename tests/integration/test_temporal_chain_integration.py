@@ -520,6 +520,32 @@ def test_chain_cross_run_revision_with_prior_state(spark, temporal_graph):
     assert "episode.temperature_high_active.closed" in types_2
 
 
+def test_chain_events_output_can_be_checkpointed_and_written(spark, temporal_graph, tmp_path):
+    """#411: the events output must survive the actions that persist it.
+
+    The other chain tests only ``collect()``. Checkpointing or writing the
+    output used to fail in ``Union.rewriteConstraints`` with ``key not
+    found: subject_type#..``, because the checkpointed strata carried
+    constraints on attributes they do not output.
+    """
+    pipe_registry, chain_pipe_ids = temporal_graph
+    chain_events_pipe = pipe_registry.get_pipe_definition(chain_pipe_ids[0])
+    key = "spark.sql.constraintPropagation.enabled"
+    assert spark.conf.get(key, "true") == "true"
+
+    events = chain_events_pipe.execute(
+        bronze_telemetry=_telemetry_run1(spark),
+        silver_conditions_current=_conditions_df(spark),
+        silver_episodes=None,
+    )
+
+    expected = events.count()
+    assert events.localCheckpoint(eager=True).count() == expected
+    events.write.parquet(str(tmp_path / "events"))
+    assert spark.read.parquet(str(tmp_path / "events")).count() == expected
+    assert spark.conf.get(key, "true") == "true", "the session setting must be restored"
+
+
 def test_chain_late_run_with_earlier_horizon_keeps_expired_episode(spark, temporal_graph):
     """gh#399: a run carrying only another subject's late event, with no
     evaluation time, must not reopen the episode run 1 expired."""
