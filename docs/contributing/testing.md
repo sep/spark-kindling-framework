@@ -33,6 +33,10 @@ poe test-system --platform fabric --test deploy    # Fabric + deploy tests
 # Extension tests (flexible filtering)
 poe test-extension                                          # Azure Monitor on all platforms
 poe test-extension --extension azure-monitor --platform fabric  # Azure Monitor on Fabric only
+poe test-extension --extension temporal --platform databricks --test chain  # one test (pytest -k)
+poe test-extension --extension temporal --platform databricks --deploy
+    # build + deploy this checkout's wheels to dev/<sha> first and test against
+    # that AZURE_BASE_PATH (extensions install from the artifact store, not PyPI)
 
 # Cleanup tests resources (flexible filtering)
 poe cleanup                              # Clean all platforms + old packages
