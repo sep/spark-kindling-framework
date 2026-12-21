@@ -166,3 +166,24 @@ evaluation time for synthetic boundaries — supply it on scheduler ticks so
 stale opens expire even with no arrivals) and
 `kindling.temporal.revise_persisted` (prior-state read switch, on by
 default).
+
+To keep conditions and episodes seconds behind arrival instead of one
+schedule interval behind, run the same declarations as a stream:
+
+```python
+from kindling.apps import run_streaming_app
+from kindling_ext_temporal import collapse_temporal_stream
+
+collapse_temporal_stream()   # one streaming pipe owns events and episodes
+run_streaming_app(["temporal.stream.default"], streaming_options={
+    "temporal.stream.default": {"trigger": {"processingTime": "30 seconds"}},
+})
+```
+
+Each micro-batch runs the whole chain and writes events, then episodes. Run
+the stream or the batch chain for these tables, never both. A stream
+evaluates expiry only when data arrives (idle ticks are not implemented
+yet), and `kindling.temporal.evaluation_time` must be unset. Run the gold
+pipe on its own schedule; it reads the episodes table as usual. The
+extension README's "Streaming execution" section lists the remaining
+limits.

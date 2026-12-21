@@ -98,6 +98,49 @@ episode rows. The per-declaration pipes remain registered and independently
 executable; the chain is an alternative lowering over the same metadata.
 Multi-source chains need no staging entity and no engine opt-in.
 
+## Streaming execution
+
+`collapse_temporal_stream()` (call it after all declarations) lowers the
+graph into one streaming pipe, `temporal.stream.<chainid>`, that owns both
+temporal tables. Run it with the streaming orchestrator:
+
+```python
+from kindling.apps import run_streaming_app
+from kindling_ext_temporal import collapse_temporal_stream
+
+collapse_temporal_stream("default")
+run_streaming_app(["temporal.stream.default"], streaming_options={
+    "temporal.stream.default": {"trigger": {"processingTime": "30 seconds"}},
+})
+```
+
+The stream reads only the base events' driving entities. Each micro-batch
+runs the same computation as the chain pipes (base envelopes, condition
+passes and determination events to quiescence) and merges events, then
+episodes. Synthetic boundaries are evaluated against the micro-batch's
+max `event_ts`, the batch chain's default. Table-sourced rules are read per
+micro-batch, so a rule ingested with `ingest_conditions` applies from the
+next new micro-batch without a restart; a retried micro-batch keeps the
+rule version its first attempt used (pinned under the query checkpoint in
+`temporal_batches/`). The callback needs no DI container, so it runs under
+Spark Connect too; base-event transforms and registry predicates defined in
+app modules travel to the worker by value.
+
+Rules for the streaming pipe:
+
+- Run either the stream or the batch chain for a set of temporal tables,
+  never both at once. `collapse_temporal_stream` unregisters the
+  per-declaration and batch chain pipes in this process; nothing guards
+  other processes.
+- `kindling.temporal.evaluation_time` must be unset: a fixed instant would
+  freeze expiry for the life of the query, so the query refuses to start.
+- The temporal entities must be Delta.
+- Not yet: idle ticks (an open episode expires only when a later micro-batch
+  arrives, so expiry with zero arrivals still needs a scheduled batch run with
+  an explicit evaluation time), and cursor handoff between the batch chain and
+  the stream (switching drivers reprocesses from the new driver's own start
+  position; the merges make that correct but not cheap).
+
 ## Configuration
 
 - `kindling.temporal.evaluation_time` — optional explicit evaluation time for
@@ -162,8 +205,10 @@ do not create a different episode identity.
 
 - revision of episodes closed by a real end event (a later-arriving end
   earlier than the accepted one never re-pairs a closed episode);
-- late-event grace windows, watermarks, replay/backfill semantics, and
-  stateful streaming execution;
+- late-event grace windows, watermarks, and replay/backfill semantics;
+- streaming idle ticks and batch/stream cursor handoff (Phase 2 of
+  `docs/proposals/temporal_streaming_driver.md`), and a sub-second stateful
+  streaming tier;
 - multi-generation orchestration beyond one condition-engine pass;
 - interval hierarchy and temporal-relation reasoning;
 - aggregation, correlation, and inference-derived event paths;

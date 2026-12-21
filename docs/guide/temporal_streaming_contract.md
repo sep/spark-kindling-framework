@@ -4,20 +4,24 @@ The contract for how the temporal extension (`kindling_ext_temporal`)
 processes events into conditions and episodes: ordering, incrementality,
 open-episode state, late events, synthetic boundaries, and closure. This
 documents the behavior of the implemented bounded engine and states, where
-relevant, what the planned streaming driver adds — streaming *execution* is
-not yet implemented; per the proposal it is a `foreachBatch` driver around
-this same engine, not a second implementation. Its design is
-[temporal_streaming_driver.md](../proposals/temporal_streaming_driver.md).
+relevant, what the streaming driver changes. The streaming driver is a
+`foreachBatch` driver around this same engine, not a second implementation.
+Its design is
+[temporal_streaming_driver.md](../proposals/temporal_streaming_driver.md);
+Phase 1 (data-triggered micro-batches) is implemented, idle ticks and
+batch/stream cursor handoff are not yet.
 
 ## One engine, two drivers
 
 All episode determination is computed by one bounded engine
 (`ConditionEngineRunner`, `EpisodeRunner`): a bounded slice of events plus
 persisted episode state in, revised episode rows and determination events
-out. Today a scheduler drives it in batch mode. The streaming mode in the
-proposal drives the identical engine from a Structured Streaming
-`foreachBatch` trigger body; nothing in this contract changes between the
-two drivers except who supplies the slice.
+out. A scheduler drives it in batch mode (the chained or per-declaration
+pipes). The streaming driver (`collapse_temporal_stream()`, pipe
+`temporal.stream.<chainid>`) drives the identical engine, through the same
+extracted chain computation, from a Structured Streaming `foreachBatch`
+callback; nothing in this contract changes between the two drivers except
+who supplies the slice.
 
 `kindling.lakeflow.temporal_mode` is a different axis and does not belong to
 this contract: it selects how the Databricks Lakeflow adapter lowers the
@@ -58,9 +62,14 @@ engines and both honor this contract:
   existence check). A first run proceeds with no prior state. The pipes
   carry a `temporal.reads_prior_state` tag so lineage tooling can see the
   feedback loop the pipe graph deliberately does not schedule around.
-- Under the planned streaming driver, the stream's checkpoint owns the
-  source→events hop and the same per-reader cursors own each downstream
-  hop — no double bookkeeping.
+- Under the streaming driver, the stream's checkpoint owns the
+  source→events hop, and there is no events→episodes hop: each micro-batch
+  computes events and episodes from one in-memory slice and one prior
+  state, and writes events first, then episodes. Prior state is read from
+  the episodes table at the start of each attempt. Table-sourced rules are
+  read per micro-batch at a version pinned for that batch id, so a retried
+  micro-batch reproduces its first attempt's rule set. The stream and the
+  batch chain must not run against the same tables at the same time.
 
 ## Ordering
 
@@ -131,8 +140,10 @@ current lifecycle state.
 - **Expiration with zero arrivals**: synthetic boundaries only fire when
   something evaluates the engine. With no new events, run the episode pipes
   on a scheduler tick with an explicit evaluation time (config or
-  parameter). The planned streaming driver has the same need
-  (empty-trigger ticks).
+  parameter). The streaming driver has the same need: Spark runs no
+  micro-batch without new data, and opt-in idle ticks are Phase 2 of the
+  proposal. Until then, schedule a batch run with an explicit evaluation
+  time while the stream is stopped, or let the next arrival close them.
 - **Sub-second latency**: out of contract; the proposal tiers it as an
   opt-in stateful-streaming optimization for specific conditions, not the
   default model.

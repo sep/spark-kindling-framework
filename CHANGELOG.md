@@ -20,6 +20,16 @@ All notable changes to spark-kindling are documented here.
   need no DI, so they work inside a Spark Connect `foreachBatch` worker.
   Check support with `is_batch_merge_preparable` and
   `is_batch_read_preparable`. `merge_as_stream` behaves as before.
+- **Temporal: streaming driver** (#397, Phase 1). `collapse_temporal_stream()`
+  lowers the temporal declarations into one streaming pipe,
+  `temporal.stream.<chainid>`, that keeps events and episodes current as
+  sources arrive. Run it with `run_streaming_app`. Each micro-batch runs the
+  same chain computation as the batch chain and writes events, then episodes,
+  so a replayed micro-batch changes nothing. Table rules apply from the next
+  micro-batch without a restart. It works under Spark Connect. Not yet: idle
+  ticks (expiry with no new data still needs a scheduled batch run) and
+  cursor handoff between the batch chain and the stream. The stream and the
+  batch chain must not run against the same tables at once.
 
 ### Fixed
 

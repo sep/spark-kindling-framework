@@ -1,0 +1,588 @@
+"""Temporal streaming driver (#397, Phase 1) against real Delta.
+
+The stream pipe's foreachBatch callback (``TemporalStreamBatch``) must:
+
+- produce the same tables as the batch chain run over the same slices
+  (driver parity),
+- leave the tables unchanged when a micro-batch is replayed, including after
+  a failure between the events and the episodes merges,
+- pick up a conditions rule ingested between micro-batches, while a retry of
+  an earlier batch keeps the rule version its first attempt pinned,
+- run with no DI container at all after a cloudpickle round trip, as in a
+  Spark Connect worker.
+
+The end-to-end test starts the stream pipe through ``SimplePipeStreamStarter``
+with an ``availableNow`` trigger, so the core sink hook is exercised too.
+"""
+
+import dataclasses
+import shutil
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from delta import configure_spark_with_delta_pip
+from pyspark.sql import SparkSession
+
+from tests.spark_test_helper import (
+    _teardown_non_delta_jvm,
+    _worker_scoped_ivy_dir,
+    set_spark_log_level,
+)
+
+pytestmark = [pytest.mark.integration, pytest.mark.requires_spark]
+
+EXTENSION_PACKAGE_ROOT = (
+    Path(__file__).resolve().parents[2] / "packages" / "extensions" / "kindling_ext_temporal"
+)
+
+T0 = datetime(2026, 7, 14, 12, 0, 0)
+T_END = datetime(2026, 7, 14, 12, 10, 0)
+TELEMETRY_COLUMNS = ["machine_id", "reading_ts", "temperature"]
+
+
+@pytest.fixture(autouse=True)
+def _extension_package_on_path(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXTENSION_PACKAGE_ROOT))
+
+
+@pytest.fixture(scope="module")
+def spark():
+    _teardown_non_delta_jvm()
+    builder = (
+        SparkSession.builder.appName("TemporalStreamingDriver")
+        .config("spark.jars.ivy", _worker_scoped_ivy_dir())
+        .master("local[2]")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config(
+            "spark.sql.catalog.spark_catalog",
+            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        )
+        .config("spark.sql.shuffle.partitions", "2")
+        .config("spark.databricks.delta.snapshotPartitions", "2")
+        .config("spark.ui.enabled", "false")
+    )
+    spark = configure_spark_with_delta_pip(builder).getOrCreate()
+    set_spark_log_level(spark, "ERROR")
+    yield spark
+    spark.stop()
+
+
+@pytest.fixture
+def temp_dir():
+    path = tempfile.mkdtemp(prefix="kindling-temporal-stream-")
+    yield Path(path)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _logger_provider():
+    provider = MagicMock()
+    provider.get_logger.return_value = MagicMock()
+    return provider
+
+
+def _delta_provider(spark, root: Path, monkeypatch):
+    from kindling.data_entities import EntityNameMapper, EntityPathLocator
+    from kindling.entity_provider_delta import DeltaEntityProvider
+    from kindling.signaling import SignalProvider
+    from kindling.spark_config import ConfigService
+    from kindling.spark_log_provider import PythonLoggerProvider
+
+    monkeypatch.setattr("kindling.entity_provider_delta.get_or_create_spark_session", lambda: spark)
+    config = MagicMock(spec=ConfigService)
+    config.get.side_effect = lambda key, default=None: (
+        "storage" if key == "kindling.delta.access_mode" else default
+    )
+    name_mapper = MagicMock(spec=EntityNameMapper)
+    name_mapper.get_table_name.side_effect = lambda entity: entity.entityid.replace(".", "_")
+    path_locator = MagicMock(spec=EntityPathLocator)
+    path_locator.get_table_path.side_effect = lambda entity: str(root / entity.entityid)
+    logger_provider = MagicMock(spec=PythonLoggerProvider)
+    logger_provider.get_logger.return_value = MagicMock()
+    return DeltaEntityProvider(
+        config=config,
+        entity_name_mapper=name_mapper,
+        path_locator=path_locator,
+        tp=logger_provider,
+        signal_provider=MagicMock(spec=SignalProvider),
+    )
+
+
+def _telemetry(spark, rows):
+    return spark.createDataFrame(rows, TELEMETRY_COLUMNS)
+
+
+SLICE_1 = [("machine-hot", T0, 95.0), ("machine-hot", T_END, 80.0), ("machine-late", T0, 95.0)]
+SLICE_2 = [("machine-late", T_END, 80.0)]
+
+
+def _conditions(spark, *, with_temperature_low=False):
+    from kindling_ext_temporal import conditions_schema
+
+    valid_from = datetime(2026, 7, 14, 11, 0, 0)
+    rows = [
+        (
+            "condition.temperature_high",
+            ["telemetry.observed"],
+            "machine",
+            {
+                "enter_when": "cast(payload['temperature'] as double) > 90",
+                "exit_when": "cast(payload['temperature'] as double) <= 90",
+            },
+            True,
+            valid_from,
+            None,
+        ),
+        (
+            "condition.thermal_excursion",
+            ["episode.temperature_high_active.closed"],
+            "machine",
+            {"enter_when": "payload['status'] = 'closed'", "exit_when": "false"},
+            True,
+            valid_from,
+            None,
+        ),
+    ]
+    if with_temperature_low:
+        rows.append(
+            (
+                "condition.temperature_low",
+                ["telemetry.observed"],
+                "machine",
+                {
+                    "enter_when": "cast(payload['temperature'] as double) < 85",
+                    "exit_when": "cast(payload['temperature'] as double) >= 85",
+                },
+                True,
+                valid_from,
+                None,
+            )
+        )
+    return spark.createDataFrame(rows, conditions_schema())
+
+
+class _Graph:
+    """Registered temporal declarations plus the services they resolve."""
+
+    def __init__(self, spark, stream_root, monkeypatch, config=None):
+        from kindling.data_entities import DataEntityManager, DataEntityRegistry
+        from kindling.data_pipes import DataPipesManager, DataPipesRegistry
+        from kindling.entity_provider_current_view import CurrentViewEntityProvider
+        from kindling.entity_provider_registry import EntityProviderRegistry
+        from kindling.spark_config import ConfigService
+        from kindling_ext_temporal import (
+            DataEpisodes,
+            DataEvents,
+            SimpleTemporalEntityResolver,
+            TemporalConditionRegistry,
+            TemporalConditionRegistryManager,
+            TemporalEntityResolver,
+            TemporalEpisodeRegistry,
+            TemporalEpisodeRegistryManager,
+            TemporalEventRegistry,
+            TemporalEventRegistryManager,
+            declare_temporal_chain,
+        )
+
+        DataEvents.reset()
+        DataEpisodes.reset()
+        self.spark = spark
+        self.resolver = SimpleTemporalEntityResolver()
+        self.entity_registry = DataEntityManager()
+        self.pipe_registry = DataPipesManager(_logger_provider())
+        self.provider = _delta_provider(spark, stream_root, monkeypatch)
+        self.current_view = CurrentViewEntityProvider(_logger_provider())
+        provider_registry = MagicMock(spec=EntityProviderRegistry)
+        provider_registry.get_provider_for_entity.side_effect = lambda entity: (
+            self.current_view if (entity.tags or {}).get("scd.companion_of") else self.provider
+        )
+        config_service = MagicMock(spec=ConfigService)
+        config_values = dict(config or {})
+        config_service.get.side_effect = lambda key, default=None: config_values.get(key, default)
+        self.services = {
+            TemporalEntityResolver: self.resolver,
+            TemporalEventRegistry: TemporalEventRegistryManager(_logger_provider()),
+            TemporalEpisodeRegistry: TemporalEpisodeRegistryManager(_logger_provider()),
+            TemporalConditionRegistry: TemporalConditionRegistryManager(_logger_provider()),
+            DataEntityRegistry: self.entity_registry,
+            DataPipesRegistry: self.pipe_registry,
+            EntityProviderRegistry: provider_registry,
+            ConfigService: config_service,
+        }
+
+        with self.di():
+
+            @DataEvents.base_event(
+                eventid="telemetry.base",
+                input_entity_id="bronze.telemetry",
+                subject_type="machine",
+                subject_keys=["machine_id"],
+                time_column="reading_ts",
+                event_type="telemetry.observed",
+                payload_columns=["temperature"],
+                source_system="stream-test",
+                use_watermark=True,
+            )
+            def normalize(df):
+                return df
+
+            DataEvents.condition_engine(engineid="default")
+            DataEpisodes.episode(
+                episodeid="episode.temperature_high_active",
+                start_event="condition.temperature_high.entered",
+                end_event="condition.temperature_high.exited",
+                subject_type="machine",
+                expires_after_seconds=300,
+            )
+            chain_ids = declare_temporal_chain()
+            self.chain_events_pipe = self.pipe_registry.get_pipe_definition(chain_ids[0])
+            self.chain_episodes_pipe = self.pipe_registry.get_pipe_definition(chain_ids[1])
+
+    def di(self):
+        def _get(dep):
+            try:
+                return self.services[dep]
+            except KeyError as exc:
+                raise AssertionError(f"Unexpected service request: {dep}") from exc
+
+        return patch("kindling.injection.GlobalInjector.get", side_effect=_get)
+
+    def entity(self, entity_id):
+        return self.entity_registry.get_entity_definition(entity_id)
+
+    def ingest(self, conditions_df):
+        from kindling_ext_temporal import ingest_conditions
+
+        with self.di():
+            ingest_conditions(
+                conditions_df,
+                resolver=self.resolver,
+                provider_factory=lambda entity: self.provider,
+                quarantine_entity_id=None,
+            )
+
+    def stream_batch_fn(self, checkpoint):
+        from kindling_ext_temporal import collapse_temporal_stream
+
+        with self.di():
+            remaining = collapse_temporal_stream()
+            pipe = self.pipe_registry.get_pipe_definition("temporal.stream.default")
+            assert "temporal.chain.events.default" not in remaining
+            return pipe.stream_sink_builder(
+                pipe=pipe,
+                output_entity=self.entity(pipe.output_entity_id),
+                checkpoint_location=str(checkpoint),
+                options={},
+            )
+
+    def table(self, entity_id, provider=None):
+        return (provider or self.provider).read_entity(self.entity(entity_id))
+
+
+def _events_key_rows(events_df):
+    return {
+        (row.event_id, row.event_type, row.generation, row.subject_id, row.event_ts)
+        for row in events_df.collect()
+    }
+
+
+def _episode_key_rows(episodes_df):
+    return {
+        (
+            row.episode_id,
+            row.episode_type,
+            row.subject_id,
+            row.status,
+            row.close_reason,
+            row.end_event_synthetic,
+            row.start_time,
+            row.end_time,
+            row.duration_ms,
+        )
+        for row in episodes_df.collect()
+    }
+
+
+def _run_batch_chain(graph, provider, telemetry):
+    """One batch chain run over ``telemetry``, persisted through ``provider``."""
+    episodes_entity = graph.entity("silver.episodes")
+    prior = (
+        provider.read_entity(episodes_entity)
+        if provider.check_entity_exists(episodes_entity)
+        else None
+    )
+    conditions = graph.table("silver.conditions").filter("__is_current = true")
+    # #411: on Spark 3.5 the batch chain's events plan fails to checkpoint or
+    # merge under constraint propagation. Off for the batch side only.
+    conf_key = "spark.sql.constraintPropagation.enabled"
+    previous = graph.spark.conf.get(conf_key, "true")
+    graph.spark.conf.set(conf_key, "false")
+    try:
+        events = graph.chain_events_pipe.execute(
+            bronze_telemetry=telemetry, silver_conditions_current=conditions, silver_episodes=prior
+        ).localCheckpoint(eager=True)
+        episodes = graph.chain_episodes_pipe.execute(silver_events=events, silver_episodes=prior)
+        provider.merge_to_entity(events, graph.entity("silver.events"))
+        provider.merge_to_entity(episodes, episodes_entity)
+    finally:
+        graph.spark.conf.set(conf_key, previous)
+
+
+def test_stream_matches_batch_chain_over_the_same_slices(spark, temp_dir, monkeypatch):
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_provider = _delta_provider(spark, temp_dir / "batch", monkeypatch)
+
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    for batch_id, rows in enumerate([SLICE_1, SLICE_2]):
+        batch_fn(_telemetry(spark, rows), batch_id)
+        _run_batch_chain(graph, batch_provider, _telemetry(spark, rows))
+
+    stream_events = graph.table("silver.events")
+    stream_episodes = graph.table("silver.episodes")
+    assert _events_key_rows(stream_events) == _events_key_rows(
+        graph.table("silver.events", batch_provider)
+    )
+    assert _episode_key_rows(stream_episodes) == _episode_key_rows(
+        graph.table("silver.episodes", batch_provider)
+    )
+
+    # Slice 1 expired machine-late; slice 2's late real end closed it and
+    # appended the corrective event, and the higher-order condition fired.
+    late = [row for row in stream_episodes.collect() if row.subject_id == "machine-late"]
+    assert [(row.status, row.close_reason) for row in late] == [("closed", "end_event")]
+    types = {row.event_type for row in stream_events.collect()}
+    assert {
+        "episode.temperature_high_active.expired",
+        "episode.temperature_high_active.closed",
+        "condition.thermal_excursion.entered",
+    } <= types
+
+
+def _snapshot(graph):
+    return (
+        _events_key_rows(graph.table("silver.events")),
+        _episode_key_rows(graph.table("silver.episodes")),
+    )
+
+
+def test_replayed_micro_batch_leaves_tables_unchanged(spark, temp_dir, monkeypatch):
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+
+    batch_fn(_telemetry(spark, SLICE_1), 0)
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    clean = _snapshot(graph)
+
+    # Spark re-runs a batch with the same id and the same slice.
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    assert _snapshot(graph) == clean
+
+
+def test_failure_between_the_two_merges_then_retry_matches_a_clean_run(
+    spark, temp_dir, monkeypatch
+):
+    from kindling_ext_temporal.streaming import TemporalStreamBatch
+
+    clean_graph = _Graph(spark, temp_dir / "clean", monkeypatch)
+    clean_graph.ingest(_conditions(spark))
+    clean_fn = clean_graph.stream_batch_fn(temp_dir / "chk_clean")
+    clean_fn(_telemetry(spark, SLICE_1), 0)
+    clean_fn(_telemetry(spark, SLICE_2), 1)
+    clean = _snapshot(clean_graph)
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_telemetry(spark, SLICE_1), 0)
+
+    def _boom(df):
+        raise RuntimeError("injected failure after the events merge")
+
+    failing = TemporalStreamBatch(dataclasses.replace(batch_fn.plan, episodes_merge=_boom))
+    with pytest.raises(RuntimeError, match="injected failure"):
+        failing(_telemetry(spark, SLICE_2), 1)
+
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    assert _snapshot(graph) == clean
+
+    # And after the episodes merge (before Spark commits the batch).
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    assert _snapshot(graph) == clean
+
+
+def test_rule_ingested_between_batches_applies_next_batch_and_retries_keep_their_pin(
+    spark, temp_dir, monkeypatch
+):
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+
+    batch_fn(_telemetry(spark, SLICE_1), 0)
+    assert "condition.temperature_low.entered" not in {
+        row.event_type for row in graph.table("silver.events").collect()
+    }
+
+    graph.ingest(_conditions(spark, with_temperature_low=True))
+
+    # A retry of batch 0 keeps the rule version its first attempt pinned.
+    batch_fn(_telemetry(spark, SLICE_1), 0)
+    assert "condition.temperature_low.entered" not in {
+        row.event_type for row in graph.table("silver.events").collect()
+    }
+
+    # The next new batch reads the new rule without a restart.
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    low = [
+        row
+        for row in graph.table("silver.events").collect()
+        if row.event_type == "condition.temperature_low.entered"
+    ]
+    assert [row.subject_id for row in low] == ["machine-late"]
+
+
+def test_callback_runs_after_cloudpickle_with_no_di_container(spark, temp_dir, monkeypatch):
+    from pyspark import cloudpickle
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+
+    with batch_fn.pickled_by_value():
+        payload = cloudpickle.dumps(batch_fn)
+    restored = cloudpickle.loads(payload)
+
+    def _no_di(dep):
+        raise AssertionError(f"the foreachBatch callback requested {dep} from DI")
+
+    with patch("kindling.injection.GlobalInjector.get", side_effect=_no_di):
+        restored(_telemetry(spark, SLICE_1), 0)
+
+    assert {row.subject_id for row in graph.table("silver.episodes").collect()} == {
+        "machine-hot",
+        "machine-late",
+    }
+
+
+def test_fixed_evaluation_time_is_rejected_at_query_start(spark, temp_dir, monkeypatch):
+    graph = _Graph(
+        spark,
+        temp_dir / "stream",
+        monkeypatch,
+        config={"kindling.temporal.evaluation_time": "2026-07-14T12:30:00"},
+    )
+    with pytest.raises(ValueError, match="kindling.temporal.evaluation_time"):
+        graph.stream_batch_fn(temp_dir / "chk")
+
+
+def test_non_delta_temporal_entity_is_rejected_at_query_start(spark, temp_dir, monkeypatch):
+    from kindling.entity_provider import BaseEntityProvider
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.provider = MagicMock(spec=BaseEntityProvider)
+    with pytest.raises(TypeError, match="Delta temporal entities only"):
+        graph.stream_batch_fn(temp_dir / "chk")
+
+
+def test_stream_pipe_runs_end_to_end_through_the_streaming_starter(spark, temp_dir, monkeypatch):
+    """Two availableNow runs over a Delta source, one commit each, through
+    SimplePipeStreamStarter's stream_sink_builder branch."""
+    from kindling.entity_provider_registry import EntityProviderRegistry
+    from kindling.pipe_streaming import SimplePipeStreamStarter
+    from kindling_ext_temporal import collapse_temporal_stream
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    graph.entity_registry.register_entity(
+        "bronze.telemetry",
+        name="telemetry",
+        merge_columns=["machine_id", "reading_ts"],
+        tags={"provider_type": "delta"},
+        schema=None,
+        partition_columns=[],
+    )
+    source_path = graph.provider.prepare_batch_read(graph.entity("bronze.telemetry")).table_path
+
+    cs = MagicMock()
+    cs.get.side_effect = lambda key, default=None: (
+        str(temp_dir / "checkpoints") if key == "kindling.storage.checkpoint_root" else default
+    )
+    with graph.di():
+        collapse_temporal_stream()
+        starter = SimplePipeStreamStarter(
+            cs,
+            graph.pipe_registry,
+            graph.services[EntityProviderRegistry],
+            graph.entity_registry,
+            MagicMock(),
+            _logger_provider(),
+        )
+        for rows in (SLICE_1, SLICE_2):
+            _telemetry(spark, rows).write.format("delta").mode("append").save(source_path)
+            query = starter.start_pipe_stream(
+                "temporal.stream.default", options={"trigger": {"availableNow": True}}
+            )
+            query.awaitTermination()
+
+    episodes = {
+        row.subject_id: (row.status, row.close_reason)
+        for row in graph.table("silver.episodes").collect()
+    }
+    assert episodes == {
+        "machine-hot": ("closed", "end_event"),
+        "machine-late": ("closed", "end_event"),
+    }
+    assert any(
+        row.event_type == "episode.temperature_high_active.expired"
+        for row in graph.table("silver.events").collect()
+    )
+    manifest = spark.read.json(
+        str(temp_dir / "checkpoints" / "temporal.stream.default" / "temporal_batches")
+    )
+    assert sorted(row.batch_id for row in manifest.collect()) == [0, 1]
+
+
+def test_packing_round_trips_each_sources_schema_exactly(spark):
+    from decimal import Decimal
+
+    from kindling_ext_temporal.streaming import pack_sources, split_sources
+    from pyspark.sql.types import (
+        DecimalType,
+        IntegerType,
+        MapType,
+        StringType,
+        StructField,
+        StructType,
+    )
+
+    schema_a = StructType(
+        [
+            StructField("machine_id", StringType()),
+            StructField("reading", DecimalType(12, 4)),
+            StructField(
+                "location", StructType([StructField("site", StringType())])
+            ),  # nested struct
+        ]
+    )
+    schema_b = StructType(
+        [
+            StructField("machine_id", StringType()),
+            StructField("reading", IntegerType()),  # same name, different type
+            StructField("labels", MapType(StringType(), StringType())),
+        ]
+    )
+    a = spark.createDataFrame([("m1", Decimal("1.2345"), ("north",))], schema_a)
+    b = spark.createDataFrame([("m2", 7, {"k": "v"})], schema_b)
+    c = spark.createDataFrame([], schema_a)
+
+    packed = pack_sources(["src.a", "src.b", "src.c"], {"src.a": a, "src.b": b, "src.c": c})
+    frames = split_sources(("src.a", "src.b", "src.c"), packed)
+
+    assert set(frames) == {"src.a", "src.b"}, "a source with no rows is left out"
+    assert frames["src.a"].schema == schema_a
+    assert frames["src.b"].schema == schema_b
+    assert frames["src.a"].collect() == a.collect()
+    assert frames["src.b"].collect() == b.collect()

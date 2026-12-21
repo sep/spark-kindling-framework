@@ -55,8 +55,9 @@ envelope from its own source frame before unioning the base stratum.
 """
 
 import threading
+from dataclasses import dataclass
 from functools import reduce
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from kindling.data_entities import DataEntityRegistry
 from kindling.data_pipes import DataPipesRegistry
@@ -421,18 +422,30 @@ def _chain_episodes_execute(events_entity_id, episode_defs):
     return execute
 
 
-def declare_temporal_chain(chainid: str = "default") -> List[str]:
-    """Lower all registered temporal declarations into the two chain pipes.
+@dataclass(frozen=True)
+class ChainDeclarations:
+    """A chain's registered declarations, resolved once for any lowering."""
 
-    Call after every ``DataEvents.base_event`` / ``DataEvents
-    .condition_engine`` / ``DataEpisodes.episode`` declaration. Returns the
-    registered pipe ids in execution order — pass them straight to
-    ``run_datapipes``.
+    chainid: str
+    base_defs: List[Any]
+    episode_defs: List[Any]
+    driving_entity_ids: List[str]
+    has_table_engine: bool
+    has_registry_engine: bool
+    events_entity: Any
+    episodes_entity: Any
+    conditions_current_id: Optional[str]
+
+
+def resolve_chain_declarations(chainid: str = "default") -> ChainDeclarations:
+    """Collect the registered declarations for a chain and register its entities.
+
+    Shared by the batch chain (``declare_temporal_chain``) and the streaming
+    driver (``collapse_temporal_stream``), so both lower the same graph.
     """
     event_registry = GlobalInjector.get(TemporalEventRegistry)
     episode_registry = GlobalInjector.get(TemporalEpisodeRegistry)
     entity_registry = GlobalInjector.get(DataEntityRegistry)
-    pipe_registry = GlobalInjector.get(DataPipesRegistry)
     resolver = GlobalInjector.get(TemporalEntityResolver)
 
     base_defs = [
@@ -474,9 +487,39 @@ def declare_temporal_chain(chainid: str = "default") -> List[str]:
         conditions_current_id = resolver.get_conditions_current_entity_id()
         TemporalPipeTranslator.ensure_entity(entity_registry, conditions_entity)
 
-    events_input_entity_ids = list(driving_entities)
-    if conditions_current_id is not None:
-        events_input_entity_ids.append(conditions_current_id)
+    episodes_entity = None
+    if episode_defs:
+        episodes_entity = resolver.get_episodes_entity()
+        TemporalPipeTranslator.ensure_entity(entity_registry, episodes_entity)
+
+    return ChainDeclarations(
+        chainid=chainid,
+        base_defs=base_defs,
+        episode_defs=episode_defs,
+        driving_entity_ids=driving_entities,
+        has_table_engine=has_table_engine,
+        has_registry_engine=has_registry_engine,
+        events_entity=events_entity,
+        episodes_entity=episodes_entity,
+        conditions_current_id=conditions_current_id,
+    )
+
+
+def declare_temporal_chain(chainid: str = "default") -> List[str]:
+    """Lower all registered temporal declarations into the two chain pipes.
+
+    Call after every ``DataEvents.base_event`` / ``DataEvents
+    .condition_engine`` / ``DataEpisodes.episode`` declaration. Returns the
+    registered pipe ids in execution order — pass them straight to
+    ``run_datapipes``.
+    """
+    pipe_registry = GlobalInjector.get(DataPipesRegistry)
+    decl = resolve_chain_declarations(chainid)
+    events_entity = decl.events_entity
+
+    events_input_entity_ids = list(decl.driving_entity_ids)
+    if decl.conditions_current_id is not None:
+        events_input_entity_ids.append(decl.conditions_current_id)
 
     events_pipe = chain_events_pipe_id(chainid)
     pipe_registry.register_pipe(
@@ -484,12 +527,12 @@ def declare_temporal_chain(chainid: str = "default") -> List[str]:
         name=f"Temporal events chain: {chainid}",
         execute=_chain_events_execute(
             chainid,
-            driving_entities,
-            conditions_current_id,
-            base_defs,
-            episode_defs,
-            has_table_engine=has_table_engine,
-            has_registry_engine=has_registry_engine,
+            decl.driving_entity_ids,
+            decl.conditions_current_id,
+            decl.base_defs,
+            decl.episode_defs,
+            has_table_engine=decl.has_table_engine,
+            has_registry_engine=decl.has_registry_engine,
         ),
         tags={
             "pipe_type": "temporal.chain_events",
@@ -499,21 +542,20 @@ def declare_temporal_chain(chainid: str = "default") -> List[str]:
             "temporal.reads_prior_state": "true",
         },
         input_entity_ids=events_input_entity_ids,
-        driving_entity_ids=list(driving_entities),
+        driving_entity_ids=list(decl.driving_entity_ids),
         output_entity_id=events_entity.entityid,
         output_type=(events_entity.tags or {}).get("provider_type", "delta"),
         use_watermark=True,
     )
 
     pipe_ids = [events_pipe]
-    if episode_defs:
-        episodes_entity = resolver.get_episodes_entity()
-        TemporalPipeTranslator.ensure_entity(entity_registry, episodes_entity)
+    if decl.episode_defs:
+        episodes_entity = decl.episodes_entity
         episodes_pipe = chain_episodes_pipe_id(chainid)
         pipe_registry.register_pipe(
             episodes_pipe,
             name=f"Temporal episodes chain: {chainid}",
-            execute=_chain_episodes_execute(events_entity.entityid, episode_defs),
+            execute=_chain_episodes_execute(events_entity.entityid, decl.episode_defs),
             tags={
                 "pipe_type": "temporal.chain_episodes",
                 "temporal.kind": "chain_episodes",
