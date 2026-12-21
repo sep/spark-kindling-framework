@@ -600,9 +600,11 @@ Differences from the plan as written:
   a pinned retry, a no-DI run after a cloudpickle round trip, the start-time
   rejections, an end-to-end run through `SimplePipeStreamStarter`, and
   pack/split schema round trips. The two-source parity fixture and the
-  per-platform system tests are still open. The parity test's batch side
-  works around #411, a pre-existing Spark 3.5 failure persisting the batch
-  chain's events frame.
+  per-platform system tests are still open. The Spark 4 lane found that
+  the trigger's events checkpoint hit #411 too (Spark carried stale
+  constraints onto checkpointed strata); the chain's `_checkpoint` now
+  takes checkpoints with constraint propagation off for that call only,
+  which fixes both drivers.
 
 
 1. Core: `PipeMetadata.stream_sink_builder` and the starter branch;

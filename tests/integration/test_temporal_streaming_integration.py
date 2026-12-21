@@ -314,20 +314,12 @@ def _run_batch_chain(graph, provider, telemetry):
         else None
     )
     conditions = graph.table("silver.conditions").filter("__is_current = true")
-    # #411: on Spark 3.5 the batch chain's events plan fails to checkpoint or
-    # merge under constraint propagation. Off for the batch side only.
-    conf_key = "spark.sql.constraintPropagation.enabled"
-    previous = graph.spark.conf.get(conf_key, "true")
-    graph.spark.conf.set(conf_key, "false")
-    try:
-        events = graph.chain_events_pipe.execute(
-            bronze_telemetry=telemetry, silver_conditions_current=conditions, silver_episodes=prior
-        ).localCheckpoint(eager=True)
-        episodes = graph.chain_episodes_pipe.execute(silver_events=events, silver_episodes=prior)
-        provider.merge_to_entity(events, graph.entity("silver.events"))
-        provider.merge_to_entity(episodes, episodes_entity)
-    finally:
-        graph.spark.conf.set(conf_key, previous)
+    events = graph.chain_events_pipe.execute(
+        bronze_telemetry=telemetry, silver_conditions_current=conditions, silver_episodes=prior
+    ).localCheckpoint(eager=True)
+    episodes = graph.chain_episodes_pipe.execute(silver_events=events, silver_episodes=prior)
+    provider.merge_to_entity(events, graph.entity("silver.events"))
+    provider.merge_to_entity(episodes, episodes_entity)
 
 
 def test_stream_matches_batch_chain_over_the_same_slices(spark, temp_dir, monkeypatch):
@@ -489,7 +481,11 @@ def test_non_delta_temporal_entity_is_rejected_at_query_start(spark, temp_dir, m
 
 def test_stream_pipe_runs_end_to_end_through_the_streaming_starter(spark, temp_dir, monkeypatch):
     """Two availableNow runs over a Delta source, one commit each, through
-    SimplePipeStreamStarter's stream_sink_builder branch."""
+    SimplePipeStreamStarter's stream_sink_builder branch.
+
+    Over Spark Connect the callback runs in a separate Python worker that
+    imports the extension, as an installed wheel would on a cluster;
+    ``poe test-spark4`` puts the extension on that worker's PYTHONPATH."""
     from kindling.entity_provider_registry import EntityProviderRegistry
     from kindling.pipe_streaming import SimplePipeStreamStarter
     from kindling_ext_temporal import collapse_temporal_stream
