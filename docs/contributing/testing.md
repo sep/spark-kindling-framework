@@ -56,6 +56,28 @@ poe deploy --platform fabric --release    # Deploy Fabric from latest release
 pytest tests/integration/test_data_pipes_integration.py -v
 ```
 
+### Extension System Tests Need Deployed Wheels
+
+The cluster bootstrap installs each extension in `kindling.extensions` from
+the artifact store's `packages/` folder, not from PyPI. The shared root
+`packages/` folder is not kept current. When the wheel isn't there, the
+bootstrap logs `Extension wheel not found` and the app fails with
+`ModuleNotFoundError`. Deploy this checkout's wheels to an isolated path
+first, and run the tests against that same path. This is what CI does with
+its per-run `AZURE_BASE_PATH`:
+
+```bash
+bash scripts/build_platform_wheels.sh
+cp runtime/scripts/kindling_bootstrap.py dist/kindling_bootstrap.py
+AZURE_BASE_PATH=dev/<your-slug> python scripts/deploy.py
+AZURE_BASE_PATH=dev/<your-slug> poe test-extension --extension temporal --platform fabric
+```
+
+To run with your own `az login` instead of the service principal, unset
+`AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`. The SDK uses
+the service principal only when all three are set; otherwise it falls back
+to `DefaultAzureCredential`, which picks up the Azure CLI login.
+
 ### System Test Filtering
 
 The `poe test-system` command uses pytest's `-k` filtering under the hood:
