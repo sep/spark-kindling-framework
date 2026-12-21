@@ -79,6 +79,47 @@ Additional platform secrets used by system tests:
 - `DATABRICKS_CLUSTER_ID`
 - platform Key Vault / test resource secrets already referenced in the workflow
 
+### Where the secrets live
+
+The system-test, deploy and Databricks jobs run in the `testing` GitHub
+environment. Its secrets (`AZURE_*`, `DATABRICKS_*`, `FABRIC_*`,
+`SYNAPSE_*` and the `CONFIG__*` overrides) take precedence over the
+repository secrets of the same name. Updating only the repository secret
+changes nothing for those jobs. Set both:
+
+```bash
+gh secret set AZURE_CLIENT_SECRET            # repository level
+gh secret set AZURE_CLIENT_SECRET --env testing
+```
+
+### Service-principal secret rotation
+
+The service principal has a single client secret, `kindling-ci`, which
+expires on 2027-12-21. When it expires or is removed, every deploy and
+system-test lane fails with `AADSTS7000215: Invalid client secret`. A
+pull-request run doesn't show this, because pull requests skip the cloud
+lanes. To rotate it, an owner of the app registration runs:
+
+```bash
+az ad app credential reset --id <AZURE_CLIENT_ID> --append \
+  --display-name kindling-ci --years 1 --query password -o tsv
+```
+
+Store the output in both secret levels above and in your local `.env`, and
+never print it. Then dispatch `databricks-system-tests.yml` to confirm the
+new secret works.
+
+### Databricks CI cluster
+
+`DATABRICKS_CLUSTER_ID` names an all-purpose cluster, `kindling-ci-uc`:
+Databricks Runtime 17.3 LTS, standard (shared) access mode, two workers,
+120-minute auto-termination. The cluster must be **pinned**. Databricks
+permanently deletes an unpinned all-purpose cluster 30 days after it
+terminates. System tests run only on runtime release tags and manual
+dispatch, so a quiet month is enough to lose the cluster. The CI service
+principal needs `CAN_RESTART` on it so the preflight can start it. When
+recreating it, update `DATABRICKS_CLUSTER_ID` at both secret levels.
+
 ## Artifact Flow
 
 The repo now builds and deploys a combined runtime wheel:
