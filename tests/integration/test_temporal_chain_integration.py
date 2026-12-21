@@ -159,8 +159,15 @@ def _multi_source_conditions_df(spark):
 
 
 @pytest.fixture()
-def temporal_graph(spark):
+def temporal_graph(temporal_graph_with_registries):
     """Register the declarations once and lower BOTH ways."""
+    pipe_registry, chain_pipe_ids, _, _ = temporal_graph_with_registries
+    return pipe_registry, chain_pipe_ids
+
+
+@pytest.fixture()
+def temporal_graph_with_registries(spark):
+    """``temporal_graph`` plus the event and episode registries it filled."""
     from kindling.data_entities import DataEntityManager, DataEntityRegistry
     from kindling.data_pipes import DataPipesManager, DataPipesRegistry
     from kindling_ext_temporal import (
@@ -218,7 +225,7 @@ def temporal_graph(spark):
         )
         chain_pipe_ids = declare_temporal_chain()
 
-    return pipe_registry, chain_pipe_ids
+    return pipe_registry, chain_pipe_ids, event_registry, episode_registry
 
 
 @pytest.fixture()
@@ -897,3 +904,91 @@ def test_chain_cross_source_duplicate_condition_id_raises(spark):
 
         with pytest.raises(ConditionValidationError, match="condition.overheat"):
             events_pipe.execute(bronze_telemetry=telemetry, silver_conditions_current=conditions_df)
+
+
+def test_pure_chain_computations_match_pipe_bodies_without_di(
+    spark, temporal_graph_with_registries
+):
+    """The extracted computations are what the streaming driver's
+    foreachBatch callback calls, where no DI container exists. Fed the
+    inputs the pipe bodies resolve, they reproduce the pipe bodies' output
+    across a cross-run revision while every GlobalInjector lookup fails."""
+    from kindling_ext_temporal.chain import (
+        compute_chain_episodes,
+        compute_chain_events,
+        validate_table_rules,
+    )
+    from kindling_ext_temporal.validation import combine_condition_rules
+
+    pipe_registry, chain_pipe_ids, events_registry, episodes_registry = (
+        temporal_graph_with_registries
+    )
+    chain_events_pipe = pipe_registry.get_pipe_definition(chain_pipe_ids[0])
+    chain_episodes_pipe = pipe_registry.get_pipe_definition(chain_pipe_ids[1])
+    conditions = _conditions_df(spark)
+
+    base_defs = [
+        events_registry.get_base_event_definition(eventid)
+        for eventid in events_registry.get_base_event_ids()
+    ]
+    episode_defs = [
+        episodes_registry.get_episode_definition(episodeid)
+        for episodeid in episodes_registry.get_episode_ids()
+    ]
+
+    def run_pipes(telemetry, eval_time, prior):
+        events = chain_events_pipe.execute(
+            bronze_telemetry=telemetry,
+            silver_conditions_current=conditions,
+            temporal_evaluation_time=eval_time,
+            silver_episodes=prior,
+        )
+        episodes = chain_episodes_pipe.execute(
+            silver_events=events, temporal_evaluation_time=eval_time, silver_episodes=prior
+        )
+        return events, episodes
+
+    def run_pure(telemetry, eval_time, prior):
+        rules = combine_condition_rules(
+            validate_table_rules(conditions, spark),
+            [],
+            has_table_engine=True,
+            has_registry_engine=False,
+        )
+        priors = {episode.episodeid: prior for episode in episode_defs}
+        events = compute_chain_events(
+            {"bronze.telemetry": telemetry},
+            driving_entity_ids=["bronze.telemetry"],
+            base_defs=base_defs,
+            episode_defs=episode_defs,
+            combined_rules=rules,
+            priors=priors,
+            evaluation_time=eval_time,
+            max_generations=10,
+        )
+        episodes = compute_chain_episodes(
+            events, episode_defs, priors=priors, evaluation_time=eval_time
+        )
+        return events, episodes
+
+    pipe_events_1, pipe_episodes_1 = run_pipes(_telemetry_run1(spark), EVAL_RUN1, None)
+    pipe_events_2, pipe_episodes_2 = run_pipes(_telemetry_run2(spark), EVAL_RUN2, pipe_episodes_1)
+
+    def _no_di(dep):
+        raise AssertionError(f"pure chain computation requested {dep} from DI")
+
+    with patch("kindling.injection.GlobalInjector.get", side_effect=_no_di):
+        pure_events_1, pure_episodes_1 = run_pure(_telemetry_run1(spark), EVAL_RUN1, None)
+        pure_events_2, pure_episodes_2 = run_pure(
+            _telemetry_run2(spark), EVAL_RUN2, pure_episodes_1
+        )
+
+        assert _events_key_rows(pure_events_1) == _events_key_rows(pipe_events_1)
+        assert _episode_key_rows(pure_episodes_1) == _episode_key_rows(pipe_episodes_1)
+        assert _events_key_rows(pure_events_2) == _events_key_rows(pipe_events_2)
+        assert _episode_key_rows(pure_episodes_2) == _episode_key_rows(pipe_episodes_2)
+    # Run 2 revised the late episode from expired to closed.
+    assert any(
+        row.subject_id == "machine-late" and row.status == "closed"
+        for row in pure_episodes_2.collect()
+    )
