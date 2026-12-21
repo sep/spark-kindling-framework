@@ -9,6 +9,16 @@ updates:
     labels:
       - "dependencies"
       - "security"
+    ignore:
+      # The dev dependency group holds PySpark and delta-spark at Spark 3.5
+      # (<4.0.0) on purpose: the default test lanes cover the Spark 3.5
+      # runtimes, and the separate Spark 4 lane (poe test-spark4) installs
+      # pyspark/delta-spark 4.0 itself. The [standalone] and [all] extras
+      # already allow 4.x, so a 4.x bump only ever targets that dev pin.
+      - dependency-name: "pyspark"
+        versions: [">=4.0.0, <5.0.0"]
+      - dependency-name: "delta-spark"
+        versions: [">=4.0.0, <5.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
