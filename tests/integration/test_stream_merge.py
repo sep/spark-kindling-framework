@@ -284,13 +284,15 @@ class TestPreparedBatchMergeAndRead:
         pinned = read_lookup.current_version(spark)
         _append_source_batch(spark, lookup_path, [("c2", "v1")])
 
-        seen_lookup = []
+        # Under Spark Connect the callback runs in a separate Python worker,
+        # so it reports what it read through a table, not a closed-over list.
+        seen_path = str(temp_dir / "seen_lookup")
 
         def per_batch(batch_df, batch_id):
             session = batch_df.sparkSession
-            seen_lookup.append(
-                sorted(r["customer_id"] for r in read_lookup.read(session, pinned).collect())
-            )
+            read_lookup.read(session, pinned).select("customer_id").write.format("delta").mode(
+                "append"
+            ).save(seen_path)
             merge_left(batch_df)
             merge_right(batch_df)
 
@@ -315,7 +317,10 @@ class TestPreparedBatchMergeAndRead:
                 r["customer_id"]: r["status"] for r in delta_provider.read_entity(entity).collect()
             }
             assert rows == {"c1": "bronze", "c2": "silver"}
-        assert seen_lookup == [["c1"]], "the pinned read must not see the later commit"
+        seen_lookup = sorted(
+            r["customer_id"] for r in spark.read.format("delta").load(seen_path).collect()
+        )
+        assert seen_lookup == ["c1"], "the pinned read must not see the later commit"
         assert sorted(r["customer_id"] for r in read_lookup.read(spark).collect()) == [
             "c1",
             "c2",
