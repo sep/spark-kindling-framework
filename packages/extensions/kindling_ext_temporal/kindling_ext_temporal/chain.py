@@ -142,6 +142,145 @@ def _resolve_source_frames(chainid, driving_entity_ids, entity_dfs):
     return source_frames
 
 
+def validate_table_rules(conditions_df, spark) -> List[Any]:
+    """Validate a conditions table's current rows; return the valid rules.
+
+    Pure: the rows are collected from ``conditions_df`` and expressions are
+    parsed through ``spark``. Invalid rows raise, as in every lowering.
+    """
+    from .validation import ActiveSparkSqlExpressionParser, TemporalConditionValidator
+
+    validator = TemporalConditionValidator(expression_parser=ActiveSparkSqlExpressionParser(spark))
+    return validator.validate_or_raise(conditions_df.collect()).valid_rules
+
+
+def compute_chain_events(
+    source_frames: Dict[str, Any],
+    *,
+    driving_entity_ids: List[str],
+    base_defs: List[Any],
+    episode_defs: List[Any],
+    combined_rules: List[Any],
+    priors: Dict[str, Any],
+    evaluation_time: Any,
+    max_generations: int,
+):
+    """The events chain computation over one bounded slice, with no DI.
+
+    Shared by the batch events chain pipe and the streaming driver's
+    ``foreachBatch`` callback, so "one engine, two drivers" holds in code.
+    Everything that needs the DI container, config or an entity read is
+    resolved by the caller and passed in:
+
+    ``source_frames``
+        driving entity id → non-empty bounded frame for this slice (empty
+        sources are absent).
+    ``combined_rules``
+        table and registry condition rules after ``combine_condition_rules``.
+    ``priors``
+        episode id → persisted episode state before this slice (or ``None``).
+        The episodes computation must get the same mapping, so determination
+        events and episode rows derive from one pre-revision state.
+    ``evaluation_time``
+        explicit evaluation instant, or ``None`` for the slice's max
+        ``event_ts``.
+
+    Computes base envelopes, then loops condition boundary passes over the
+    newest stratum and determination events over the accumulated union
+    until quiescence or ``max_generations``. Returns the new events,
+    deduplicated by ``event_id``.
+    """
+    from .engine import ConditionEngineRunner, EpisodeRunner
+
+    ordered_defs = sorted(
+        (metadata for metadata in base_defs if metadata.input_entity_id in source_frames),
+        key=lambda metadata: driving_entity_ids.index(metadata.input_entity_id),
+    )
+
+    stratum = _checkpoint(
+        _union(
+            [
+                TemporalPipeTranslator.select_event_envelope(
+                    (
+                        metadata.transform(source_frames[metadata.input_entity_id])
+                        if metadata.transform
+                        else source_frames[metadata.input_entity_id]
+                    ),
+                    metadata,
+                )
+                for metadata in ordered_defs
+            ]
+        )
+    )
+
+    engine = ConditionEngineRunner()
+    episode_runner = EpisodeRunner()
+    accumulated = stratum
+    for _ in range(max_generations):
+        fresh: List[Any] = []
+
+        if combined_rules:
+            boundaries = _checkpoint(engine.execute_rules(stratum, combined_rules))
+            if not boundaries.isEmpty():
+                accumulated = accumulated.unionByName(boundaries)
+                fresh.append(boundaries)
+
+        if episode_defs:
+            determinations = _union(
+                [
+                    episode_runner.execute_determination_events(
+                        accumulated,
+                        episode,
+                        evaluation_time=evaluation_time,
+                        existing_episodes_df=priors[episode.episodeid],
+                    )
+                    for episode in episode_defs
+                ]
+            )
+            new_determinations = _checkpoint(
+                determinations.join(accumulated.select("event_id"), on="event_id", how="left_anti")
+            )
+            if not new_determinations.isEmpty():
+                accumulated = accumulated.unionByName(new_determinations)
+                fresh.append(new_determinations)
+
+        if not fresh:
+            break
+        stratum = _union(fresh)
+
+    return accumulated.dropDuplicates(["event_id"])
+
+
+def compute_chain_episodes(
+    events_df,
+    episode_defs: List[Any],
+    *,
+    priors: Dict[str, Any],
+    evaluation_time: Any,
+):
+    """The episodes chain computation over one events slice, with no DI.
+
+    Pairs every episode declaration against ``events_df`` and its prior
+    state from ``priors`` (episode id → persisted state or ``None``), and
+    returns one frame to merge by ``episode_id``. Shared by the batch
+    episodes chain pipe and the streaming driver.
+    """
+    from .engine import EpisodeRunner
+
+    runner = EpisodeRunner()
+    return _union(
+        [
+            runner.execute(
+                events_df,
+                episode,
+                evaluation_time=evaluation_time,
+                existing_episodes_df=priors[episode.episodeid],
+            )
+            for episode in episode_defs
+        ]
+    )
+
+
 def _chain_events_execute(
     chainid,
     driving_entity_ids,
@@ -152,7 +291,11 @@ def _chain_events_execute(
     has_table_engine,
     has_registry_engine,
 ):
-    """Build the events-chain body: strata in memory, one returned frame.
+    """Build the events-chain body: resolve inputs, then compute.
+
+    The body resolves everything DI-dependent (evaluation time, table and
+    registry rules, prior episode state, ``max_generations``) and hands it
+    to ``compute_chain_events``.
 
     ``chainid`` identifies the chain in generated pipe ids and diagnostics.
     ``driving_entity_ids`` is the ordered base-event source list; each source
@@ -176,34 +319,9 @@ def _chain_events_execute(
     def execute(**entity_dfs):
         source_frames = _resolve_source_frames(chainid, driving_entity_ids, entity_dfs)
 
-        from .engine import ConditionEngineRunner, EpisodeRunner
-        from .validation import (
-            ActiveSparkSqlExpressionParser,
-            TemporalConditionValidator,
-            combine_condition_rules,
-        )
+        from .validation import combine_condition_rules
 
         evaluation_time = TemporalPipeTranslator.resolve_evaluation_time(entity_dfs)
-        ordered_defs = sorted(
-            (metadata for metadata in base_defs if metadata.input_entity_id in source_frames),
-            key=lambda metadata: driving_entity_ids.index(metadata.input_entity_id),
-        )
-
-        stratum = _checkpoint(
-            _union(
-                [
-                    TemporalPipeTranslator.select_event_envelope(
-                        (
-                            metadata.transform(source_frames[metadata.input_entity_id])
-                            if metadata.transform
-                            else source_frames[metadata.input_entity_id]
-                        ),
-                        metadata,
-                    )
-                    for metadata in ordered_defs
-                ]
-            )
-        )
 
         table_rules: List[Any] = []
         if conditions_current_id is not None:
@@ -216,12 +334,9 @@ def _chain_events_execute(
                     f"Temporal events chain expected input '{conditions_key}', got: {available}"
                 ) from exc
             # Driving frames are read through one Spark session for a pipe run.
-            validator = TemporalConditionValidator(
-                expression_parser=ActiveSparkSqlExpressionParser(
-                    next(iter(source_frames.values())).sparkSession
-                )
+            table_rules = validate_table_rules(
+                conditions_df, next(iter(source_frames.values())).sparkSession
             )
-            table_rules = validator.validate_or_raise(conditions_df.collect()).valid_rules
 
         registry_rules = (
             GlobalInjector.get(TemporalConditionRegistry).get_all_conditions()
@@ -246,50 +361,22 @@ def _chain_events_execute(
             for episode in episode_defs
         }
 
-        engine = ConditionEngineRunner()
-        episode_runner = EpisodeRunner()
-        accumulated = stratum
-        for _ in range(_resolve_max_generations(entity_dfs)):
-            fresh: List[Any] = []
-
-            if combined_rules:
-                boundaries = _checkpoint(engine.execute_rules(stratum, combined_rules))
-                if not boundaries.isEmpty():
-                    accumulated = accumulated.unionByName(boundaries)
-                    fresh.append(boundaries)
-
-            if episode_defs:
-                determinations = _union(
-                    [
-                        episode_runner.execute_determination_events(
-                            accumulated,
-                            episode,
-                            evaluation_time=evaluation_time,
-                            existing_episodes_df=priors[episode.episodeid],
-                        )
-                        for episode in episode_defs
-                    ]
-                )
-                new_determinations = _checkpoint(
-                    determinations.join(
-                        accumulated.select("event_id"), on="event_id", how="left_anti"
-                    )
-                )
-                if not new_determinations.isEmpty():
-                    accumulated = accumulated.unionByName(new_determinations)
-                    fresh.append(new_determinations)
-
-            if not fresh:
-                break
-            stratum = _union(fresh)
-
-        return accumulated.dropDuplicates(["event_id"])
+        return compute_chain_events(
+            source_frames,
+            driving_entity_ids=driving_entity_ids,
+            base_defs=base_defs,
+            episode_defs=episode_defs,
+            combined_rules=combined_rules,
+            priors=priors,
+            evaluation_time=evaluation_time,
+            max_generations=_resolve_max_generations(entity_dfs),
+        )
 
     return execute
 
 
 def _chain_episodes_execute(events_entity_id, episode_defs):
-    """Build the episodes body: pair every declaration, one merged frame."""
+    """Build the episodes body: resolve inputs, then pair every declaration."""
 
     def execute(**entity_dfs):
         events_key = events_entity_id.replace(".", "_")
@@ -301,22 +388,13 @@ def _chain_episodes_execute(events_entity_id, episode_defs):
                 f"Temporal episodes chain expected input '{events_key}', got: {available}"
             ) from exc
 
-        from .engine import EpisodeRunner
-
         evaluation_time = TemporalPipeTranslator.resolve_evaluation_time(entity_dfs)
-        runner = EpisodeRunner()
-        return _union(
-            [
-                runner.execute(
-                    events_df,
-                    episode,
-                    evaluation_time=evaluation_time,
-                    existing_episodes_df=TemporalPipeTranslator.resolve_prior_episodes(
-                        entity_dfs, episode
-                    ),
-                )
-                for episode in episode_defs
-            ]
+        priors = {
+            episode.episodeid: TemporalPipeTranslator.resolve_prior_episodes(entity_dfs, episode)
+            for episode in episode_defs
+        }
+        return compute_chain_episodes(
+            events_df, episode_defs, priors=priors, evaluation_time=evaluation_time
         )
 
     return execute
