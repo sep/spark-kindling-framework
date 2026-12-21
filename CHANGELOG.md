@@ -2,6 +2,21 @@
 
 All notable changes to spark-kindling are documented here.
 
+## Unreleased
+
+### Fixed
+
+- **Temporal: a later run no longer reopens an expired episode** (#399). An
+  episode closed synthetically (expired, or invalidated past
+  `max_duration_seconds`) went back to `open` when a later run's horizon fell
+  before its synthetic end, for example a run after an evaluation-time tick
+  that carried only late events, while its `.expired` or `.invalidated`
+  event stayed in the events table. Re-running the slice that holds the
+  start did the same. Such an episode now changes only when a real end pairs
+  with it; a late real end still closes it under the same `episode_id` and
+  emits the corrective determination event. A run whose evaluation time
+  lies past the synthetic end no longer re-emits the unchanged episode row.
+
 ## [0.14.3] - 2026-11-13
 
 ### Fixed

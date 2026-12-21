@@ -185,6 +185,11 @@ class EpisodeRunner:
             # time this pipe runs; reconstruct episodes whose real end is in
             # this batch so the corrective determination event still fires.
             reconstruct_batch_closed=True,
+            # For the same reason prior state can already hold the synthetic
+            # closure this batch produces; it must still emit its event. An
+            # earlier horizon only recomputes "open", which emits nothing, and
+            # a repeat closure re-emits the same deterministic event_id.
+            keep_synthetic_closures=True,
         ).filter(F.col("status").isin("closed", "expired", "invalidated"))
         determination_event = episode.determination_event or f"{episode.episodeid}.closed"
         expiration_event = episode.expiration_event or f"{episode.episodeid}.expired"
@@ -267,6 +272,7 @@ class EpisodeRunner:
         evaluation_time=None,
         existing_episodes_df=None,
         reconstruct_batch_closed=False,
+        keep_synthetic_closures=False,
     ):
         from pyspark.sql import functions as F
         from pyspark.sql.window import Window
@@ -277,16 +283,31 @@ class EpisodeRunner:
             starts = starts.filter(F.col("subject_type") == F.lit(episode.subject_type))
             ends = ends.filter(F.col("subject_type") == F.lit(episode.subject_type))
 
-        starts = starts.withColumn("__temporal_reconstructed_start", F.lit(False))
+        starts = starts.withColumns(
+            {
+                "__temporal_reconstructed_start": F.lit(False),
+                "__temporal_synthetic_closure": F.lit(False),
+            }
+        )
         if existing_episodes_df is not None:
-            reconstructed = (
-                EpisodeRunner._reconstruct_start_boundaries(
-                    existing_episodes_df,
-                    episode,
-                    batch_events_df=events_df if reconstruct_batch_closed else None,
+            persisted = EpisodeRunner._reconstruct_start_boundaries(
+                existing_episodes_df,
+                episode,
+                batch_events_df=events_df if reconstruct_batch_closed else None,
+            ).dropDuplicates(["event_id"])
+            if not keep_synthetic_closures:
+                # A replayed start of a persisted synthetic closure (a re-run
+                # slice) is replaced by its reconstructed row, which carries
+                # the closure flag, so it cannot be recomputed against an
+                # earlier horizon. An anti-join keeps the plan shallow: Spark
+                # Connect rejects deeply nested plans.
+                starts = starts.join(
+                    persisted.filter(F.col("__temporal_synthetic_closure")).select("event_id"),
+                    on="event_id",
+                    how="left_anti",
                 )
-                .dropDuplicates(["event_id"])
-                .join(starts.select("event_id"), on="event_id", how="left_anti")
+            reconstructed = persisted.join(
+                starts.select("event_id"), on="event_id", how="left_anti"
             )
             # allowMissingColumns: the driving events frame can carry
             # incremental-read bookkeeping columns (SourceVersion,
@@ -321,16 +342,23 @@ class EpisodeRunner:
                 "__temporal_evaluation_time",
                 F.lit(evaluation_time).cast("timestamp"),
             )
-        # A reconstructed start with no new end event and no evaluation time
-        # carries no new information; emitting it would recompute the
-        # persisted episode as merely "open" and regress its lifecycle state.
-        paired = paired.filter(
-            ~(
-                F.col("start.__temporal_reconstructed_start")
-                & F.col("end.event_id").isNull()
-                & F.col("__temporal_evaluation_time").isNull()
-            )
+        # A persisted start with no new end event carries no new information
+        # when it was reconstructed and there is no evaluation time; emitting
+        # it would recompute the episode as merely "open".
+        no_new_information = (
+            F.col("start.__temporal_reconstructed_start")
+            & F.col("__temporal_evaluation_time").isNull()
         )
+        if not keep_synthetic_closures:
+            # Nor when the persisted episode already has a synthetic closure
+            # (expired, or invalidated past max duration). The earliest
+            # synthetic boundary is terminal until a real end supersedes it,
+            # so recomputing it against this run's horizon could only repeat
+            # it or, with a horizon before the synthetic end, regress the
+            # episode row to "open" while its determination event stays in
+            # the events table.
+            no_new_information = no_new_information | F.col("start.__temporal_synthetic_closure")
+        paired = paired.filter(~(F.col("end.event_id").isNull() & no_new_information))
 
         expiration_time = F.lit(None).cast("timestamp")
         if episode.expires_after_seconds is not None:
@@ -458,6 +486,10 @@ class EpisodeRunner:
         late-end revision would otherwise be terminal by the time its
         corrective determination event should be emitted. Deterministic
         determination event ids keep the re-emit idempotent.
+
+        Each row carries ``__temporal_synthetic_closure``: true for an episode
+        already closed synthetically (expired, or invalidated past max
+        duration), which only a real end may revise.
         """
         from pyspark.sql import functions as F
 
@@ -486,6 +518,10 @@ class EpisodeRunner:
         else:
             start_generation = F.lit(1)
 
+        synthetic_closure = (F.col("status") == F.lit("expired")) | (
+            (F.col("status") == F.lit("invalidated"))
+            & F.coalesce(F.col("end_event_synthetic"), F.lit(False))
+        )
         string_map = "map<string,string>"
         return revisable.select(
             F.col("start_event_id").alias("event_id"),
@@ -500,6 +536,7 @@ class EpisodeRunner:
             F.lit(None).cast(string_map).alias("payload"),
             F.lit(None).cast(string_map).alias("attributes"),
             F.current_timestamp().alias("ingested_at"),
+            synthetic_closure.alias("__temporal_synthetic_closure"),
         )
 
     @staticmethod

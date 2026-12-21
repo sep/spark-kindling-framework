@@ -812,17 +812,233 @@ def test_episode_runner_does_not_regress_persisted_state_without_new_information
     ).collect()
     assert no_information == []
 
-    recomputed = runner.execute(
+    # A synthetic closure is terminal until a real end arrives: a later
+    # horizon would only repeat it, so nothing is emitted.
+    later_horizon = runner.execute(
         empty_boundaries,
         episode,
         evaluation_time=observed_at + timedelta(minutes=20),
         existing_episodes_df=persisted,
     ).collect()
-    assert len(recomputed) == 1
-    assert recomputed[0].status == "expired"
-    assert recomputed[0].episode_id == persisted.collect()[0].episode_id
-    assert recomputed[0].end_time == observed_at + timedelta(minutes=5)
-    assert recomputed[0].duration_ms == 300000
+    assert later_horizon == []
+
+
+def _unrelated_events_df(spark, observed_at):
+    """A base envelope for another subject that enters no condition (gh#399)."""
+    from kindling_ext_temporal import events_schema
+
+    return spark.createDataFrame(
+        [
+            (
+                "source-other",
+                "telemetry.observed",
+                0,
+                "base",
+                "machine",
+                "machine-2",
+                observed_at,
+                "sensor",
+                None,
+                {"temperature": "85"},
+                None,
+                observed_at,
+            ),
+        ],
+        events_schema(),
+    )
+
+
+def _persisted_synthetic_closure(spark, runner, episode, observed_at):
+    from kindling_ext_temporal import ConditionEngineRunner
+
+    boundaries = ConditionEngineRunner().execute(_unclosed_events_df(spark), _conditions_df(spark))
+    persisted = runner.execute(
+        boundaries, episode, evaluation_time=observed_at + timedelta(minutes=10)
+    )
+    return boundaries, persisted
+
+
+@pytest.mark.requires_spark
+@pytest.mark.parametrize(
+    "limits, persisted_status",
+    [
+        ({"expires_after_seconds": 300}, "expired"),
+        ({"max_duration_seconds": 300}, "invalidated"),
+    ],
+)
+def test_episode_runner_keeps_synthetic_closure_across_earlier_horizon(
+    spark, limits, persisted_status
+):
+    """gh#399: a later run whose horizon precedes the synthetic end must not
+    reopen the persisted episode, with or without an explicit evaluation time."""
+    from kindling_ext_temporal import EpisodeMetadata, EpisodeRunner
+
+    observed_at = datetime(2026, 7, 14, 12, 0, 0)
+    episode = EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        subject_type="machine",
+        **limits,
+    )
+    runner = EpisodeRunner()
+    _, persisted = _persisted_synthetic_closure(spark, runner, episode, observed_at)
+    persisted_row = persisted.collect()[0]
+    assert persisted_row.status == persisted_status
+    assert persisted_row.end_event_synthetic is True
+
+    # Only another subject's late event: its event_ts is the run's horizon.
+    late_batch = _unrelated_events_df(spark, observed_at + timedelta(minutes=1))
+    for evaluation_time in (None, observed_at + timedelta(minutes=2)):
+        assert (
+            runner.execute(
+                late_batch,
+                episode,
+                evaluation_time=evaluation_time,
+                existing_episodes_df=persisted,
+            ).collect()
+            == []
+        )
+        assert (
+            runner.execute_determination_events(
+                late_batch,
+                episode,
+                evaluation_time=evaluation_time,
+                existing_episodes_df=persisted,
+            ).collect()
+            == []
+        )
+
+
+@pytest.mark.requires_spark
+@pytest.mark.parametrize(
+    "limits, emitted_event",
+    [
+        ({"expires_after_seconds": 300}, "episode.temperature_high_active.expired"),
+        ({"max_duration_seconds": 300}, "episode.temperature_high_active.invalidated"),
+    ],
+)
+def test_determination_pipe_emits_closure_its_episode_pipe_just_persisted(
+    spark, limits, emitted_event
+):
+    """Per-declaration lowering runs the episode pipe first, so the
+    determination pipe's prior state already holds this batch's synthetic
+    closure; its event must still be emitted (gh#399 review)."""
+    from kindling_ext_temporal import (
+        ConditionEngineRunner,
+        EpisodeMetadata,
+        TemporalPipeTranslator,
+    )
+
+    observed_at = datetime(2026, 7, 14, 12, 0, 0)
+    episode = EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        subject_type="machine",
+        **limits,
+    )
+    boundaries = ConditionEngineRunner().execute(_unclosed_events_df(spark), _conditions_df(spark))
+    evaluation_time = observed_at + timedelta(minutes=10)
+
+    episodes = TemporalPipeTranslator.episode_execute(episode)(
+        silver_events=boundaries,
+        temporal_evaluation_time=evaluation_time,
+        silver_episodes=None,
+    )
+    persisted = spark.createDataFrame(episodes.collect(), episodes.schema)
+    assert persisted.collect()[0].end_event_synthetic is True
+
+    events = TemporalPipeTranslator.episode_determination_event_execute(episode)(
+        silver_events=boundaries,
+        temporal_evaluation_time=evaluation_time,
+        silver_episodes=persisted,
+    ).collect()
+
+    assert [e.event_type for e in events] == [emitted_event]
+    assert events[0].correlation_id == persisted.collect()[0].episode_id
+
+
+@pytest.mark.requires_spark
+def test_episode_runner_late_real_end_supersedes_synthetic_closure_under_earlier_horizon(spark):
+    """gh#399: the no-reopen rule must not block a real end that arrives late."""
+    from kindling_ext_temporal import (
+        ConditionEngineRunner,
+        EpisodeMetadata,
+        EpisodeRunner,
+    )
+
+    observed_at = datetime(2026, 7, 14, 12, 0, 0)
+    episode = EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        determination_event="episode.temperature_high_active.closed",
+        expires_after_seconds=300,
+        subject_type="machine",
+    )
+    runner = EpisodeRunner()
+    _, persisted = _persisted_synthetic_closure(spark, runner, episode, observed_at)
+    persisted_row = persisted.collect()[0]
+    assert persisted_row.status == "expired"
+
+    # The real end lands before the expiry instant; no evaluation time, so the
+    # horizon (the end's own event_ts) precedes the persisted synthetic end.
+    late_end = ConditionEngineRunner().execute(
+        _end_only_events_df(spark, observed_at + timedelta(minutes=4)), _conditions_df(spark)
+    )
+    revised = runner.execute(late_end, episode, existing_episodes_df=persisted).collect()
+    events = runner.execute_determination_events(
+        late_end, episode, existing_episodes_df=persisted
+    ).collect()
+
+    assert len(revised) == 1
+    assert revised[0].episode_id == persisted_row.episode_id
+    assert revised[0].status == "closed"
+    assert revised[0].end_event_synthetic is False
+    assert revised[0].end_time == observed_at + timedelta(minutes=4)
+    assert [e.event_type for e in events] == ["episode.temperature_high_active.closed"]
+    assert events[0].correlation_id == persisted_row.episode_id
+
+
+@pytest.mark.requires_spark
+def test_episode_runner_replayed_start_keeps_synthetic_closure(spark):
+    """gh#399: re-running the slice that holds the start (a backfill or a
+    watermark reset) with an earlier horizon must not reopen the episode."""
+    from kindling_ext_temporal import EpisodeMetadata, EpisodeRunner
+
+    observed_at = datetime(2026, 7, 14, 12, 0, 0)
+    episode = EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        expires_after_seconds=300,
+        subject_type="machine",
+    )
+    runner = EpisodeRunner()
+    boundaries, persisted = _persisted_synthetic_closure(spark, runner, episode, observed_at)
+    assert persisted.collect()[0].status == "expired"
+
+    for evaluation_time in (None, observed_at + timedelta(minutes=1)):
+        replayed = runner.execute(
+            boundaries,
+            episode,
+            evaluation_time=evaluation_time,
+            existing_episodes_df=persisted,
+        ).collect()
+        assert replayed == []
 
 
 @pytest.mark.requires_spark
