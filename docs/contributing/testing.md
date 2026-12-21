@@ -33,6 +33,10 @@ poe test-system --platform fabric --test deploy    # Fabric + deploy tests
 # Extension tests (flexible filtering)
 poe test-extension                                          # Azure Monitor on all platforms
 poe test-extension --extension azure-monitor --platform fabric  # Azure Monitor on Fabric only
+poe test-extension --extension temporal --platform databricks --test chain  # one test (pytest -k)
+poe test-extension --extension temporal --platform databricks --deploy
+    # build + deploy this checkout's wheels to dev/<sha> first and test against
+    # that AZURE_BASE_PATH (extensions install from the artifact store, not PyPI)
 
 # Cleanup tests resources (flexible filtering)
 poe cleanup                              # Clean all platforms + old packages
@@ -60,14 +64,17 @@ the artifact store's `packages/` folder, not from PyPI. The shared root
 bootstrap logs `Extension wheel not found` and the app fails with
 `ModuleNotFoundError`. Deploy this checkout's wheels to an isolated path
 first, and run the tests against that same path. This is what CI does with
-its per-run `AZURE_BASE_PATH`:
+its per-run `AZURE_BASE_PATH`. `--deploy` does both:
 
 ```bash
-bash scripts/build_platform_wheels.sh
-cp runtime/scripts/kindling_bootstrap.py dist/kindling_bootstrap.py
-AZURE_BASE_PATH=dev/<your-slug> python scripts/deploy.py
-AZURE_BASE_PATH=dev/<your-slug> poe test-extension --extension temporal --platform fabric
+poe test-extension --extension temporal --platform databricks --deploy
 ```
+
+It runs `scripts/deploy_isolated.sh`. That builds the wheels and deploys
+them, with the bootstrap script, to `dev/<short sha>`, adding
+`-dirty-<timestamp>` when the tree has uncommitted changes. It then runs the
+tests with that `AZURE_BASE_PATH`. To choose the path yourself, set
+`AZURE_BASE_PATH` before running.
 
 To run with your own `az login` instead of the service principal, unset
 `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`. The SDK uses

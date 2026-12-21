@@ -283,3 +283,50 @@ def test_build_pytest_args_keeps_files_on_one_worker_for_combined_suites(monkeyp
             test_runner.TestRunOptions(suite=suite, paths=["tests/unit"], workers="8")
         )
         assert args[args.index("-n") :][:4] == ["-n", "8", "--dist", "loadscope"], suite
+
+
+def _poe_task(name):
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    return tomllib.loads(pyproject.read_text())["tool"]["poe"]["tasks"][name]
+
+
+def test_test_extension_poe_task_forwards_test_filter_and_offers_isolated_deploy():
+    """poe test-extension must be able to target one test and deploy this
+    checkout's wheels first (#404), so extension runs never need to bypass
+    poe and call the runner directly."""
+    task = _poe_task("test-extension")
+    args = {a["name"]: a for a in task["args"]}
+
+    assert {"extension", "platform", "test", "deploy"} <= set(args)
+    assert args["deploy"]["type"] == "boolean"
+    assert '${test:+--test "$test"}' in task["shell"]
+    assert "scripts/deploy_isolated.sh" in task["shell"]
+    assert "export AZURE_BASE_PATH" in task["shell"]
+
+
+def test_main_run_extension_suite_with_test_filter(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(test_runner, "run_tests", lambda options: captured.update(o=options) or 0)
+
+    rc = test_runner.main(
+        [
+            "run",
+            "--suite",
+            "extension",
+            "--path",
+            "tests/system/extensions/temporal",
+            "--platform",
+            "fabric",
+            "--test",
+            "cross_run_lifecycle",
+        ]
+    )
+
+    assert rc == 0
+    options = captured["o"]
+    assert options.suite == "extension"
+    assert options.platform == "fabric"
+    assert options.test_filter == "cross_run_lifecycle"
