@@ -34,6 +34,7 @@ Design: ``docs/proposals/temporal_streaming_driver.md``. Idle ticks and the
 batch/stream cursor handoff are Phase 2.
 """
 
+import functools
 import hashlib
 import logging
 import sys
@@ -139,6 +140,22 @@ def split_sources(driving_entity_ids: Tuple[str, ...], batch_df) -> Dict[str, An
 _INSTALLED_TOP_LEVEL = {"pyspark", "delta", "py4j", "builtins", "numpy", "pandas", "pyarrow"}
 
 
+def _underlying_callables(func: Any) -> List[Any]:
+    """``func`` itself, or what a ``functools.partial`` wraps.
+
+    A partial reports ``functools`` as its module, so the app function it
+    wraps (and any callable bound into its arguments) would otherwise be
+    pickled by reference.
+    """
+    if not isinstance(func, functools.partial):
+        return [func]
+    found = _underlying_callables(func.func)
+    for value in (*func.args, *func.keywords.values()):
+        if callable(value):
+            found.extend(_underlying_callables(value))
+    return found
+
+
 def _by_value_module(func: Any) -> Optional[Any]:
     """The module ``func`` should travel by value from, or None."""
     module_name = getattr(func, "__module__", None) or ""
@@ -170,13 +187,14 @@ def callables_pickled_by_value(callables: Iterable[Any]):
     registered = []
     try:
         for func in callables:
-            module = _by_value_module(func)
-            if module is None:
-                continue
-            if module.__name__ in cloudpickle.list_registry_pickle_by_value():
-                continue
-            cloudpickle.register_pickle_by_value(module)
-            registered.append(module)
+            for underlying in _underlying_callables(func):
+                module = _by_value_module(underlying)
+                if module is None:
+                    continue
+                if module.__name__ in cloudpickle.list_registry_pickle_by_value():
+                    continue
+                cloudpickle.register_pickle_by_value(module)
+                registered.append(module)
         yield
     finally:
         for module in registered:
@@ -427,6 +445,27 @@ def _provider_for(entity):
     return GlobalInjector.get(EntityProviderRegistry).get_provider_for_entity(entity)
 
 
+def _registered_entity(chainid: str, entity) -> Any:
+    """The registry's definition of a temporal output entity.
+
+    The resolver's entity is only a default that ``ensure_entity`` registers
+    when the app has not; the batch pipes and the streaming starter write
+    through the registry's definition, so the stream's prepared handles must
+    too (destination, provider, ``read_only``). A derived dataset is
+    recomputed from its inputs, which a per-batch merge cannot do.
+    """
+    from kindling.data_entities import DataEntityRegistry, derived_config_from_tags
+
+    registered = GlobalInjector.get(DataEntityRegistry).get_entity_definition(entity.entityid)
+    resolved = registered if registered is not None else entity
+    if derived_config_from_tags(resolved).enabled:
+        raise TypeError(
+            f"Temporal stream '{chainid}': entity '{resolved.entityid}' is a derived "
+            "dataset (dataset.kind='derived') and cannot be a streaming sink"
+        )
+    return resolved
+
+
 def _prepared_merge(chainid: str, entity) -> Any:
     from kindling.entity_provider import is_batch_merge_preparable
 
@@ -493,10 +532,12 @@ def build_trigger_plan(decl: ChainDeclarations, checkpoint_location: str) -> Tem
     )
     max_generations = _config("kindling.temporal.max_generations", None)
 
+    events_entity = _registered_entity(chainid, decl.events_entity)
     episodes_merge = episodes_read = None
     if decl.episode_defs:
-        episodes_merge = _prepared_merge(chainid, decl.episodes_entity)
-        episodes_read = _prepared_read(chainid, decl.episodes_entity)
+        episodes_entity = _registered_entity(chainid, decl.episodes_entity)
+        episodes_merge = _prepared_merge(chainid, episodes_entity)
+        episodes_read = _prepared_read(chainid, episodes_entity)
 
     return TemporalTriggerPlan(
         chainid=chainid,
@@ -515,7 +556,7 @@ def build_trigger_plan(decl: ChainDeclarations, checkpoint_location: str) -> Tem
         max_generations=(
             DEFAULT_MAX_GENERATIONS if max_generations is None else int(max_generations)
         ),
-        events_merge=_prepared_merge(chainid, decl.events_entity),
+        events_merge=_prepared_merge(chainid, events_entity),
         episodes_merge=episodes_merge,
         episodes_read=episodes_read,
         revise_persisted=parse_bool_config(

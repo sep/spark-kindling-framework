@@ -124,7 +124,8 @@ next new micro-batch without a restart; a retried micro-batch keeps the
 rule version its first attempt used (pinned under the query checkpoint in
 `temporal_batches/`). The callback needs no DI container, so it runs under
 Spark Connect too; base-event transforms and registry predicates defined in
-app modules travel to the worker by value.
+app modules (including ones wrapped in `functools.partial`) travel to the
+worker by value.
 
 Rules for the streaming pipe:
 
@@ -134,7 +135,11 @@ Rules for the streaming pipe:
   other processes.
 - `kindling.temporal.evaluation_time` must be unset: a fixed instant would
   freeze expiry for the life of the query, so the query refuses to start.
-- The temporal entities must be Delta.
+- The temporal entities must be Delta and must not be derived datasets
+  (`dataset.kind='derived'`); the query refuses to start otherwise. It
+  writes through the registered definitions of the events and episodes
+  entities, so an app's own registration (destination, provider,
+  `read_only`) applies, as it does for the batch chain.
 - Not yet: idle ticks (an open episode expires only when a later micro-batch
   arrives, so expiry with zero arrivals still needs a scheduled batch run with
   an explicit evaluation time), and cursor handoff between the batch chain and
