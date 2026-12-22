@@ -4,6 +4,23 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Streaming pipes can own their sink.** A pipe that sets
+  `stream_sink_builder` gets its transformed stream handed to the
+  `foreachBatch` callback the builder returns, instead of merging or
+  appending into `output_entity_id`. This is for sinks that are not one
+  provider's merge or append, such as writing two entities from one
+  micro-batch. The starter still does the streaming reads, the provenance
+  drop and the derived-sink guard, and forwards `trigger` and `query_name`.
+- **Prepared Delta merges and reads for `foreachBatch` callbacks.**
+  `DeltaEntityProvider.prepare_batch_merge(entity)` returns the per-batch
+  merge that `merge_as_stream` runs, and `prepare_batch_read(entity)` returns
+  a reader that can pin a table version. Both are resolved on the driver and
+  need no DI, so they work inside a Spark Connect `foreachBatch` worker.
+  Check support with `is_batch_merge_preparable` and
+  `is_batch_read_preparable`. `merge_as_stream` behaves as before.
+
 ### Fixed
 
 - **Temporal: a later run no longer reopens an expired episode** (#399). An

@@ -732,3 +732,122 @@ def test_surrogate_keys_are_added_before_the_sink_starts(write_mode):
     apply_keys.assert_called_once_with(pipe.execute.return_value, dst_entity)
     sink = out_provider.merge_as_stream if write_mode == "merge" else out_provider.append_as_stream
     assert sink.call_args.args[0] is keyed
+
+
+# --- stream_sink_builder: pipes that own their streaming sink ---------------
+
+
+def _sink_builder_starter(builder, dst_tags=None):
+    dst_entity = Mock(
+        entityid="entity.dst",
+        tags=dst_tags or {"provider_type": "delta", "provider.access_mode": "catalog"},
+        merge_columns=["order_id"],
+    )
+    out_provider = Mock(spec=_MergeCapableProvider)
+    starter, pipe = _make_starter(dst_entity, out_provider)
+    pipe.stream_sink_builder = builder
+    return starter, pipe, dst_entity, out_provider
+
+
+def test_stream_sink_builder_replaces_the_provider_sink():
+    batch_fn = Mock(name="batch_fn", spec=lambda batch_df, batch_id: None)
+    builder = Mock(return_value=batch_fn)
+    starter, pipe, dst_entity, out_provider = _sink_builder_starter(builder)
+
+    result = starter.start_pipe_stream(
+        "pipe1",
+        options={
+            "base_checkpoint_path": "/custom-chk",
+            "trigger": {"availableNow": True},
+            "query_name": "temporal-default",
+        },
+    )
+
+    builder.assert_called_once_with(
+        pipe=pipe,
+        output_entity=dst_entity,
+        checkpoint_location="/custom-chk/pipe1",
+        options={"trigger": {"availableNow": True}, "query_name": "temporal-default"},
+    )
+    stream = pipe.execute.return_value
+    stream.writeStream.outputMode.assert_called_once_with("update")
+    writer = stream.writeStream.outputMode.return_value.option.return_value
+    stream.writeStream.outputMode.return_value.option.assert_called_once_with(
+        "checkpointLocation", "/custom-chk/pipe1"
+    )
+    writer.foreachBatch.assert_called_once_with(batch_fn)
+    after_batch = writer.foreachBatch.return_value
+    after_batch.trigger.assert_called_once_with(availableNow=True)
+    named = after_batch.trigger.return_value.queryName
+    named.assert_called_once_with("temporal-default")
+    assert result is named.return_value.start.return_value
+
+    # None of the provider sink steps run: the builder owns the write.
+    out_provider.merge_as_stream.assert_not_called()
+    out_provider.append_as_stream.assert_not_called()
+
+
+def test_stream_sink_builder_skips_surrogate_keys_and_provenance_stamp():
+    builder = Mock(return_value=lambda batch_df, batch_id: None)
+    starter, _, _, _ = _sink_builder_starter(builder)
+
+    with (
+        patch("kindling.surrogate_keys.apply_surrogate_keys") as apply_keys,
+        patch("kindling.pipe_streaming.stamp_provenance") as stamp,
+    ):
+        starter.start_pipe_stream("pipe1")
+
+    apply_keys.assert_not_called()
+    stamp.assert_not_called()
+
+
+def test_stream_sink_builder_foreach_batch_runs_inside_pickled_by_value():
+    """Spark Connect serializes the callback inside foreachBatch(), so a
+    callback's by-value registration must be active exactly then."""
+    events = []
+
+    class _Ctx:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, *exc):
+            events.append("exit")
+            return False
+
+    class _BatchFn:
+        def __call__(self, batch_df, batch_id):
+            pass
+
+        def pickled_by_value(self):
+            return _Ctx()
+
+    batch_fn = _BatchFn()
+    starter, pipe, _, _ = _sink_builder_starter(Mock(return_value=batch_fn))
+    writer = pipe.execute.return_value.writeStream.outputMode.return_value.option.return_value
+    writer.foreachBatch.side_effect = lambda fn: events.append("foreachBatch") or Mock()
+
+    starter.start_pipe_stream("pipe1")
+
+    assert events == ["enter", "foreachBatch", "exit"]
+
+
+def test_stream_sink_builder_must_return_a_callable():
+    starter, _, _, _ = _sink_builder_starter(Mock(return_value="not callable"))
+    with pytest.raises(TypeError, match="stream_sink_builder must return"):
+        starter.start_pipe_stream("pipe1")
+
+
+def test_stream_sink_builder_still_rejects_a_derived_output():
+    builder = Mock()
+    starter, _, _, _ = _sink_builder_starter(
+        builder, dst_tags={"provider_type": "delta", "dataset.kind": "derived"}
+    )
+    with pytest.raises(TypeError, match="derived dataset"):
+        starter.start_pipe_stream("pipe1")
+    builder.assert_not_called()
+
+
+def test_stream_sink_builder_is_not_config_overridable():
+    from kindling.data_pipes import DataPipesManager
+
+    assert "stream_sink_builder" in DataPipesManager._NON_OVERRIDABLE_FIELDS

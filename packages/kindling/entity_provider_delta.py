@@ -1,6 +1,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from functools import reduce
 from typing import Callable, Dict, Literal, Optional, Tuple, Type
@@ -32,6 +33,8 @@ from pyspark.sql.types import StructType
 from .data_entities import *
 from .entity_provider import (
     BaseEntityProvider,
+    BatchMergePreparableEntityProvider,
+    BatchReadPreparableEntityProvider,
     DestinationEnsuringProvider,
     IncrementalReadableEntityProvider,
     ReplaceWritableEntityProvider,
@@ -861,6 +864,140 @@ def _enforce_schema_drift_for_batch(
     )
 
 
+@dataclass(frozen=True, eq=False)
+class DeltaBatchMerge:
+    """A merge into one Delta entity, resolved on the driver, run per batch.
+
+    Returned by ``DeltaEntityProvider.prepare_batch_merge``. Calling it
+    merges one bounded DataFrame into the entity with the same SCD1/SCD2
+    semantics as ``merge_to_entity``, but without its per-merge signals and
+    spans.
+
+    Every field is plain, picklable data: no provider instance, no live
+    SparkSession, no DI-resolved service. That is the whole point.
+    ``foreachBatch()`` cloudpickles its callback, and under Spark Connect
+    the callback runs in a freshly spawned worker process
+    (``foreach_batch_worker.py``) that never ran ``initialize_framework()``.
+    Two failure modes rule out anything else:
+
+    1. A captured provider (or anything holding a live SparkSession or
+       Delta table handle) fails to *pickle*: a live session or Connect
+       client is not picklable (PySparkPicklingError:
+       STREAMING_CONNECT_SERIALIZATION_ERROR).
+    2. A ``GlobalInjector.get(...)`` call fails at *run time* with a plain
+       ``KeyError``: the worker's injector has no bindings at all.
+
+    The session comes from the batch itself (``batch_df.sparkSession``).
+    """
+
+    table_name: Optional[str]
+    table_path: Optional[str]
+    access_mode: str
+    entity: EntityMetadata
+    cfg: SCDConfig
+    strategy_name: str
+    merge_condition: str
+    drift_policy: str
+    # SCD2 surrogate-key plan: a frozen dataclass that carries a custom
+    # generator's *function object*, so its name is never looked up in the
+    # worker (whose registry is empty unless the module is imported there).
+    key_plan: Optional[object] = None
+
+    def pickled_by_value(self):
+        """Context manager to wrap ``foreachBatch()`` in.
+
+        Spark Connect serializes the callback inside
+        ``DataStreamWriter.foreachBatch()``. A custom surrogate-key
+        generator must travel by value then, because its module may not be
+        importable in the worker.
+        """
+        from kindling.surrogate_keys import generator_pickled_by_value
+
+        return generator_pickled_by_value(self.key_plan)
+
+    def __call__(self, batch_df: DataFrame) -> None:
+        cfg = self.cfg
+        entity = self.entity
+        spark = batch_df.sparkSession
+
+        if cfg.enabled and cfg.sequence_by:
+            from pyspark.sql import Window
+            from pyspark.sql.functions import row_number
+
+            latest_per_key = Window.partitionBy(*entity.merge_columns).orderBy(
+                col(cfg.sequence_by).desc()
+            )
+            batch_df = (
+                batch_df.withColumn("__row_rank", row_number().over(latest_per_key))
+                .filter(col("__row_rank") == 1)
+                .drop("__row_rank")
+            )
+
+        # A *fresh* DeltaTableReference, bound to this batch's own session --
+        # never `get_or_create_spark_session()`'s default (a bare
+        # `SparkSession.builder.getOrCreate()` in an isolated worker would
+        # build an unrelated, disconnected local session, not the Connect
+        # session the batch actually belongs to).
+        batch_table_ref = DeltaTableReference(
+            table_name=self.table_name,
+            table_path=self.table_path,
+            access_mode=self.access_mode,
+            spark=spark,
+        )
+        delta_table = batch_table_ref.get_delta_table()
+
+        _enforce_schema_drift_for_batch(batch_df, entity, delta_table, self.drift_policy)
+
+        # Class-level lookup, not a provider instance: no tracing wrapper
+        # (a span per micro-batch would blow the hot-loop budget; per-batch
+        # visibility comes from the streaming listener's batch_progress
+        # events) and no merge_to_entity signals. `DeltaMergeStrategies` is a
+        # plain class-level registry of stateless strategies, so it needs
+        # nothing an isolated worker doesn't already have.
+        strategy_kwargs = {"key_plan": self.key_plan} if self.key_plan is not None else {}
+        strategy = DeltaMergeStrategies.get(self.strategy_name)
+        strategy.apply(delta_table, batch_df, entity, self.merge_condition, **strategy_kwargs)
+
+
+@dataclass(frozen=True)
+class DeltaBatchRead:
+    """A read of one Delta entity, resolved on the driver, run anywhere.
+
+    Returned by ``DeltaEntityProvider.prepare_batch_read``. Like
+    ``DeltaBatchMerge`` it holds only plain values and takes its session
+    from the caller, so it works inside a Spark Connect ``foreachBatch``
+    worker that has no DI container. A caller that must see the same data
+    on every attempt at a micro-batch records ``current_version`` once and
+    passes it back to ``read``.
+    """
+
+    table_name: Optional[str]
+    table_path: Optional[str]
+    access_mode: str
+
+    def _reference(self, spark) -> DeltaTableReference:
+        return DeltaTableReference(
+            table_name=self.table_name,
+            table_path=self.table_path,
+            access_mode=self.access_mode,
+            spark=spark,
+        )
+
+    def current_version(self, spark) -> int:
+        """The table's latest committed version."""
+        history = self._reference(spark).get_delta_table().history(1)
+        return int(history.select("version").first()["version"])
+
+    def read(self, spark, version: Optional[int] = None) -> DataFrame:
+        """Read the table, at ``version`` when given."""
+        if version is None:
+            return self._reference(spark).get_delta_table().toDF()
+        reader = spark.read.format("delta").option("versionAsOf", int(version))
+        if self.access_mode == DeltaAccessMode.CATALOG:
+            return reader.table(self.table_name)
+        return reader.load(self.table_path)
+
+
 @GlobalInjector.singleton_autobind()
 class DeltaEntityProvider(
     EntityProvider,
@@ -873,6 +1010,8 @@ class DeltaEntityProvider(
     ReplaceWritableEntityProvider,
     StreamWritableEntityProvider,
     StreamMergeableEntityProvider,
+    BatchMergePreparableEntityProvider,
+    BatchReadPreparableEntityProvider,
     SignalEmitter,
 ):
     """
@@ -2119,9 +2258,8 @@ class DeltaEntityProvider(
         Each micro-batch applies the same SCD1/SCD2 merge semantics as the
         batch path (``merge_to_entity``), but does *not* go through
         ``merge_to_entity`` itself, and does not emit its per-merge signals
-        -- see ``_merge_batch``'s docstring for why. Micro-batch replay
-        after a failure is safe because the merge is idempotent by business
-        key.
+        -- see ``DeltaBatchMerge`` for why. Micro-batch replay after a
+        failure is safe because the merge is idempotent by business key.
 
         The merge contract is one row per business key per merge (Delta
         rejects multiple source rows matching one target row). A streaming
@@ -2133,6 +2271,60 @@ class DeltaEntityProvider(
         there is no ordering authority, and the one-row-per-key contract is
         the source's to uphold.
         """
+        options = options or {}
+        # The private resolver, not the public (traced) one: this call is
+        # already inside merge_as_stream's span.
+        merge_batch = self._prepare_batch_merge(entity, stream_df=df)
+
+        def _merge_batch(batch_df, batch_id):
+            # Captures only `merge_batch`, a DeltaBatchMerge of plain,
+            # picklable values. Must not reference `self`, `GlobalInjector`
+            # or any DI-resolved provider/service (see DeltaBatchMerge).
+            merge_batch(batch_df)
+
+        # Spark Connect serializes the callback here; a custom generator must
+        # travel by value (its module may not be importable in the worker).
+        with merge_batch.pickled_by_value():
+            writer = (
+                df.writeStream.outputMode("update")
+                .option("checkpointLocation", checkpoint_location)
+                .foreachBatch(_merge_batch)
+            )
+        trigger = options.get("trigger")
+        if trigger:
+            writer = writer.trigger(**trigger)
+        query_name = options.get("query_name")
+        if query_name:
+            writer = writer.queryName(query_name)
+        return writer.start()
+
+    def prepare_batch_merge(self, entity) -> DeltaBatchMerge:
+        """Resolve a merge into ``entity`` and return the per-batch function.
+
+        The returned ``DeltaBatchMerge`` is what ``merge_as_stream`` runs
+        for every micro-batch. A pipe whose streaming sink writes several
+        entities from one micro-batch prepares one per entity, calls them
+        from its own ``foreachBatch`` callback, and wraps ``foreachBatch()``
+        in each one's ``pickled_by_value()``. The destination table is
+        created here when it does not exist yet.
+        """
+        return self._prepare_batch_merge(entity)
+
+    def prepare_batch_read(self, entity) -> DeltaBatchRead:
+        """Resolve a read of ``entity`` and return a DI-free handle.
+
+        The handle reads through a session the caller passes in, optionally
+        at a pinned version. The table must exist when the handle is used;
+        this method does not create it.
+        """
+        table_ref = self._get_table_reference(entity)
+        return DeltaBatchRead(
+            table_name=table_ref.table_name,
+            table_path=table_ref.table_path,
+            access_mode=table_ref.access_mode,
+        )
+
+    def _prepare_batch_merge(self, entity, stream_df=None) -> DeltaBatchMerge:
         if self._is_read_only(entity):
             raise ReadOnlyEntityError(entity.entityid)
         if not entity.merge_columns:
@@ -2141,7 +2333,6 @@ class DeltaEntityProvider(
                 f"(business keys) to build the merge condition"
             )
 
-        options = options or {}
         cfg = scd_config_from_tags(entity)
 
         # An entity that explicitly declares its input as a change feed is
@@ -2166,155 +2357,62 @@ class DeltaEntityProvider(
         # missing column would silently skip the per-batch collapse and the
         # query would die mid-stream on Delta's multiple-source-rows rule.
         # Fail fast at query start instead (micro-batch schema == stream
-        # schema, so checking here covers every batch).
-        if cfg.enabled and cfg.sequence_by and cfg.sequence_by not in df.columns:
+        # schema, so checking here covers every batch). Checked before the
+        # destination is created, so a rejected query leaves nothing behind.
+        if (
+            stream_df is not None
+            and cfg.enabled
+            and cfg.sequence_by
+            and cfg.sequence_by not in stream_df.columns
+        ):
             raise ValueError(
                 f"Entity '{entity.entityid}': scd.sequence_by column "
                 f"'{cfg.sequence_by}' is missing from the streaming DataFrame — "
                 f"the per-batch latest-row-per-key collapse cannot run"
             )
 
-        # Everything `_merge_batch` needs gets resolved *here*, on the
-        # driver, before the writer is even built -- not inside the
-        # callback. `foreachBatch()`'s callback runs, under Spark Connect,
-        # in `foreach_batch_worker.py`: a freshly spawned Python process
-        # that unpickles the callback and calls it, but never ran
-        # `initialize_framework()`'s bootstrap sequence. Its
-        # `GlobalInjector` therefore has zero bindings registered --
-        # `GlobalInjector.get(...)` fails there with a bare `KeyError` for
-        # *any* interface, not just `EntityProvider` (confirmed against a
-        # real job log: the lookup cascaded from `EntityProvider` to
-        # `EntityNameMapper` next). `_get_table_reference` reaches into
-        # `self.enm`/`self.epl`/`self.config` (all DI-resolved), so it must
-        # run here, while `self` and the DI container are still available,
-        # and only plain, already-resolved data extracted from the result
-        # -- never the `DeltaTableReference` object itself, which binds its
-        # own live SparkSession at construction -- gets captured below.
+        # Everything the per-batch merge needs gets resolved *here*, on the
+        # driver, while `self` and the DI container are available.
+        # `_get_table_reference` reaches into `self.enm`/`self.epl`/
+        # `self.config` (all DI-resolved); only plain data extracted from the
+        # result -- never the `DeltaTableReference` object itself, which
+        # binds its own live SparkSession at construction -- goes into the
+        # DeltaBatchMerge.
         table_ref = self._get_table_reference(entity)
         if not self._check_table_exists(table_ref):
             # Mirrors merge_to_entity's own "create empty, then merge"
             # bootstrap: writing the raw dataframe would skip SCD
             # bookkeeping, and the isolated foreachBatch worker has no DI
             # to create a missing table with anyway. Doing this once here,
-            # before the query starts, is strictly better than the old
-            # per-batch check: a genuinely missing table now fails fast at
-            # query start instead of on the first micro-batch.
+            # before the query starts, makes a genuinely missing table fail
+            # fast at query start instead of on the first micro-batch.
             self.ensure_entity_table(entity)
             # ensure_entity_table() resolves its own table_ref internally,
             # so re-fetch to pick up anything it filled in (e.g. table_path
             # for a newly created managed/name-mode table).
             table_ref = self._get_table_reference(entity)
 
-        # Only plain, picklable strings cross into the closure -- never
-        # `table_ref` itself.
-        table_name = table_ref.table_name
-        table_path = table_ref.table_path
-        access_mode = table_ref.access_mode
-
-        strategy_name = _resolve_merge_strategy_name(cfg, entity)
-        merge_condition = self._build_merge_condition("old", "new", entity.merge_columns)
-        # SCD2 surrogate keys are minted inside the per-batch merge. Resolve
-        # the plan here, on the driver: a custom generator's *function
-        # object* travels in the plan, so its name is never looked up in the
-        # isolated worker (whose registry is empty unless the generator's
-        # module happens to be imported there).
-        strategy_kwargs = {}
+        # SCD2 surrogate keys are minted inside the per-batch merge; the plan
+        # is resolved here, on the driver.
         key_plan = None
         if cfg.enabled:
             from kindling.surrogate_keys import resolve_surrogate_keys
 
             key_plan = resolve_surrogate_keys(entity)
-            if key_plan is not None:
-                strategy_kwargs["key_plan"] = key_plan
-        drift_policy = (
-            str((entity.tags or {}).get("schema.drift") or "").strip().lower() or "evolve"
+
+        return DeltaBatchMerge(
+            table_name=table_ref.table_name,
+            table_path=table_ref.table_path,
+            access_mode=table_ref.access_mode,
+            entity=entity,
+            cfg=cfg,
+            strategy_name=_resolve_merge_strategy_name(cfg, entity),
+            merge_condition=self._build_merge_condition("old", "new", entity.merge_columns),
+            drift_policy=(
+                str((entity.tags or {}).get("schema.drift") or "").strip().lower() or "evolve"
+            ),
+            key_plan=key_plan,
         )
-
-        def _merge_batch(batch_df, batch_id):
-            # Must not reference `self`, `GlobalInjector`, or any
-            # DI-resolved provider/service -- see this method's docstring
-            # for the two distinct failure modes that ruled those out:
-            #
-            # 1. A captured `self` (or anything holding a live
-            #    SparkSession/Delta table handle) fails to *pickle* --
-            #    `foreachBatch()` cloudpickles this callback up front to
-            #    ship it off, and a live SparkSession/Connect client isn't
-            #    picklable (PySparkPicklingError:
-            #    STREAMING_CONNECT_SERIALIZATION_ERROR).
-            # 2. Even having dodged that, a captured `GlobalInjector.get(...)`
-            #    call fails at *run time* with a plain `KeyError` -- the
-            #    isolated worker process's injector was never bootstrapped
-            #    and has no bindings at all.
-            #
-            # Everything referenced here is either a plain picklable value
-            # captured from the enclosing scope (table_name, table_path,
-            # access_mode, entity, cfg, strategy_name, merge_condition,
-            # drift_policy, strategy_kwargs -- the surrogate key plan is a
-            # plain frozen dataclass holding the generator function object --
-            # all plain dataclasses/strings/enums with no
-            # live session or service reference) or is looked up fresh from
-            # the micro-batch's own bound session (batch_df.sparkSession)
-            # once this function actually runs.
-            spark = batch_df.sparkSession
-
-            if cfg.enabled and cfg.sequence_by:
-                from pyspark.sql import Window
-                from pyspark.sql.functions import row_number
-
-                latest_per_key = Window.partitionBy(*entity.merge_columns).orderBy(
-                    col(cfg.sequence_by).desc()
-                )
-                batch_df = (
-                    batch_df.withColumn("__row_rank", row_number().over(latest_per_key))
-                    .filter(col("__row_rank") == 1)
-                    .drop("__row_rank")
-                )
-
-            # A *fresh* DeltaTableReference, bound to this micro-batch's own
-            # session -- never `get_or_create_spark_session()`'s default (a
-            # bare `SparkSession.builder.getOrCreate()` in this isolated
-            # process would build an unrelated, disconnected local session,
-            # not the Connect session the batch actually belongs to).
-            batch_table_ref = DeltaTableReference(
-                table_name=table_name,
-                table_path=table_path,
-                access_mode=access_mode,
-                spark=spark,
-            )
-            delta_table = batch_table_ref.get_delta_table()
-
-            _enforce_schema_drift_for_batch(batch_df, entity, delta_table, drift_policy)
-
-            # Class-attribute lookup deliberately bypasses the per-instance
-            # tracing wrapper (trace_ops) and any `DeltaEntityProvider`
-            # instance entirely: a span per micro-batch would blow the
-            # hot-loop budget, and per-batch visibility comes from the
-            # streaming listener's batch_progress events instead (also why
-            # this path skips merge_to_entity's per-merge signal
-            # emissions). `DeltaMergeStrategies` is a plain class-level
-            # registry (no DI, no instance state) and its strategies are
-            # themselves stateless, so calling it directly here needs
-            # nothing this isolated worker process doesn't already have.
-            strategy = DeltaMergeStrategies.get(strategy_name)
-            strategy.apply(delta_table, batch_df, entity, merge_condition, **strategy_kwargs)
-
-        from kindling.surrogate_keys import generator_pickled_by_value
-
-        # Spark Connect serializes the callback here; a custom generator must
-        # travel by value (its module may not be importable in the worker).
-        with generator_pickled_by_value(key_plan):
-            writer = (
-                df.writeStream.outputMode("update")
-                .option("checkpointLocation", checkpoint_location)
-                .foreachBatch(_merge_batch)
-            )
-        trigger = options.get("trigger")
-        if trigger:
-            writer = writer.trigger(**trigger)
-        query_name = options.get("query_name")
-        if query_name:
-            writer = writer.queryName(query_name)
-        return writer.start()
 
     def merge_to_entity(self, df: DataFrame, entity):
         """Merge DataFrame to entity table with signal emissions."""

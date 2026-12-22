@@ -260,3 +260,68 @@ class TestStreamMergeSCD2:
         assert rows[0]["status"] == "gold"
         assert rows[0]["__is_current"] is True
         assert rows[0]["__effective_from"] == datetime(2026, 7, 3)
+
+
+class TestPreparedBatchMergeAndRead:
+    """prepare_batch_merge / prepare_batch_read against real Delta: the
+    building blocks of a stream_sink_builder that writes two entities from
+    one micro-batch and reads a third at a pinned version."""
+
+    def test_one_callback_merges_two_entities_and_reads_a_pinned_version(
+        self, spark, delta_provider, temp_dir
+    ):
+        from pyspark import cloudpickle
+
+        left = _make_entity("silver.fanout_left")
+        right = _make_entity("silver.fanout_right")
+        lookup = _make_entity("silver.fanout_lookup")
+        lookup_path = delta_provider.prepare_batch_read(lookup).table_path
+        _append_source_batch(spark, lookup_path, [("c1", "v0")])
+
+        merge_left = delta_provider.prepare_batch_merge(left)
+        merge_right = delta_provider.prepare_batch_merge(right)
+        read_lookup = delta_provider.prepare_batch_read(lookup)
+        pinned = read_lookup.current_version(spark)
+        _append_source_batch(spark, lookup_path, [("c2", "v1")])
+
+        # Under Spark Connect the callback runs in a separate Python worker,
+        # so it reports what it read through a table, not a closed-over list.
+        seen_path = str(temp_dir / "seen_lookup")
+
+        def per_batch(batch_df, batch_id):
+            session = batch_df.sparkSession
+            read_lookup.read(session, pinned).select("customer_id").write.format("delta").mode(
+                "append"
+            ).save(seen_path)
+            merge_left(batch_df)
+            merge_right(batch_df)
+
+        # The prepared handles must survive the trip to a Connect worker.
+        for handle in (merge_left, merge_right, read_lookup):
+            assert type(cloudpickle.loads(cloudpickle.dumps(handle))) is type(handle)
+
+        source_path = str(temp_dir / "source_fanout")
+        _append_source_batch(spark, source_path, [("c1", "bronze"), ("c2", "silver")])
+        query = (
+            spark.readStream.format("delta")
+            .load(source_path)
+            .writeStream.option("checkpointLocation", str(temp_dir / "chk_fanout"))
+            .trigger(availableNow=True)
+            .foreachBatch(per_batch)
+            .start()
+        )
+        query.awaitTermination()
+
+        for entity in (left, right):
+            rows = {
+                r["customer_id"]: r["status"] for r in delta_provider.read_entity(entity).collect()
+            }
+            assert rows == {"c1": "bronze", "c2": "silver"}
+        seen_lookup = sorted(
+            r["customer_id"] for r in spark.read.format("delta").load(seen_path).collect()
+        )
+        assert seen_lookup == ["c1"], "the pinned read must not see the later commit"
+        assert sorted(r["customer_id"] for r in read_lookup.read(spark).collect()) == [
+            "c1",
+            "c2",
+        ]

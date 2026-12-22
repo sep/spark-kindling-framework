@@ -174,14 +174,18 @@ class TestWrapProviderOps:
         no tracing wrapper to bypass anymore because there is no
         instance-bound method call left to wrap.
         """
-        from kindling.entity_provider_delta import DeltaEntityProvider
+        from kindling.entity_provider_delta import DeltaBatchMerge, DeltaEntityProvider
 
-        source = inspect.getsource(DeltaEntityProvider.merge_as_stream)
+        # The per-batch merge lives in DeltaBatchMerge (prepared by
+        # prepare_batch_merge, run by merge_as_stream's callback).
+        source = inspect.getsource(DeltaEntityProvider.merge_as_stream) + inspect.getsource(
+            DeltaBatchMerge
+        )
         # Check the call pattern specifically, not prose: the docstring
         # legitimately mentions "merge_to_entity" by name to explain what
         # this path does NOT do.
         assert ".merge_to_entity(" not in source
-        assert "DeltaMergeStrategies.get(" in source
+        assert "DeltaMergeStrategies.get(" in inspect.getsource(DeltaBatchMerge.__call__)
 
 
 class _SparkConnectLikeDataFrame:

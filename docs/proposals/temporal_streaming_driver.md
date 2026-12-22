@@ -212,6 +212,20 @@ gates it, and the temporal stream pipe fails fast at query start when
 either temporal entity's provider lacks it. Phase 1 supports Delta only,
 which is the default provider for all three temporal entities.
 
+The callback also has to read two tables without DI: the conditions base
+table at a pinned version, and the episodes table for prior state. The
+read-side counterpart, `prepare_batch_read(entity)` (gated by
+`is_batch_read_preparable`), returns a handle with
+`current_version(spark)` and `read(spark, version=None)` that reads through
+the session the caller passes in.
+
+Both prepared objects are plain frozen dataclasses (`DeltaBatchMerge`,
+`DeltaBatchRead`). A prepared merge with a custom surrogate-key generator
+exposes `pickled_by_value()`. When the callback a `stream_sink_builder`
+returns has a `pickled_by_value()` method, the starter calls
+`foreachBatch()` inside it, so the temporal callback can register its user
+modules there too.
+
 ### Packing several driving sources into one stream
 
 A pipe can declare several driving entities

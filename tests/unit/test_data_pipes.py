@@ -49,6 +49,7 @@ class TestPipeMetadata:
             "output_type",
             "use_watermark",
             "driving_entity_ids",
+            "stream_sink_builder",
         }
 
         assert (
