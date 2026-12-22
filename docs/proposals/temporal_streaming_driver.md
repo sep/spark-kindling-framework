@@ -1,6 +1,7 @@
 # Streaming Driver for the Temporal Chain
 
-**Status:** Proposed. No framework or extension code changes made yet.
+**Status:** Phase 1 implemented (data-triggered micro-batches). Phase 2
+(idle ticks, batch/stream cursor handoff) not started.
 **Created:** 2026-12-19
 **Reviewed against:** `main` at `e5669e6` (post-0.14.3)
 **Tracking:** [issue #397](https://github.com/sep/spark-kindling-framework/issues/397),
@@ -350,8 +351,12 @@ inputs before its first merge.
 
 #### Pinning per batch
 
-The stream pipe keeps a small Delta **batch manifest** under its checkpoint
-directory (`<checkpoint>/temporal_batches`), keyed by `batch_id`:
+The stream pipe keeps a small **batch manifest** under its checkpoint
+directory (`<checkpoint>/temporal_batches`), keyed by `batch_id`. It is one
+JSON directory per batch (`batch_id=<n>/`), not a Delta table: on Unity
+Catalog the checkpoint root is often a volume, and volumes do not support
+Delta tables. Each batch writes its own directory once, so no two writers
+ever touch the same file:
 
 | Column | Meaning |
 |---|---|
@@ -575,7 +580,32 @@ added the expiry-sizing rule above.
 - cloudpickle by-value transport of a base transform and a registry
   predicate defined in an app module that is not importable in the worker.
 
-**Phase 1 — driver, data triggers only.**
+**Phase 1 — driver, data triggers only. Implemented.** Steps 1–4 below
+shipped as #410 (core), #409 (pure chain computations) and the driver PR.
+Differences from the plan as written:
+
+- The core also gained `prepare_batch_read` (see "Core refactor"), which the
+  callback uses for the pinned conditions read and the prior-state read.
+- Prior episode state is read at the episodes table's version current when
+  each attempt starts, so both computations in an attempt see one snapshot.
+- The batch manifest is JSON (see "Pinning per batch"); with no ticks in
+  Phase 1, it records only `batch_id`, `conditions_version` and
+  `registry_rules_digest`. Pruning old rows is not implemented.
+- The by-value pickling helper (`callables_pickled_by_value`) lives in the
+  temporal extension rather than replacing `generator_pickled_by_value`.
+- `declare_temporal_stream` registers the stream pipe without unregistering
+  anything, mirroring `declare_temporal_chain`.
+- Tests cover parity with the batch chain over matching slices, replay (a
+  repeated batch, and a failure between the two merges), rules as data with
+  a pinned retry, a no-DI run after a cloudpickle round trip, the start-time
+  rejections, an end-to-end run through `SimplePipeStreamStarter`, and
+  pack/split schema round trips. The two-source parity fixture and the
+  per-platform system tests are still open. The Spark 4 lane found that
+  the trigger's events checkpoint hit #411 too (Spark carried stale
+  constraints onto checkpointed strata); the chain's `_checkpoint` now
+  takes checkpoints with constraint propagation off for that call only,
+  which fixes both drivers.
+
 
 1. Core: `PipeMetadata.stream_sink_builder` and the starter branch;
    `DeltaEntityProvider.prepare_batch_merge` extracted from

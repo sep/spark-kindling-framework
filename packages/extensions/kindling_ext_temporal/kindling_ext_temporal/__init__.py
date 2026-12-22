@@ -35,6 +35,11 @@ from .registry import (
     TemporalEventRegistry,
     TemporalEventRegistryManager,
 )
+from .streaming import (
+    chain_stream_pipe_id,
+    collapse_temporal_stream,
+    declare_temporal_stream,
+)
 from .translation import TemporalPipeTranslator
 from .validation import (
     ActiveSparkSqlExpressionParser,
@@ -50,9 +55,12 @@ __all__ = [
     "BaseEventMetadata",
     "chain_episodes_pipe_id",
     "chain_events_pipe_id",
+    "chain_stream_pipe_id",
     "collapse_temporal_chain",
+    "collapse_temporal_stream",
     "conditions_entity_schema",
     "declare_temporal_chain",
+    "declare_temporal_stream",
     "ConditionEngineRunner",
     "ConditionEngineMetadata",
     "ConditionRule",
