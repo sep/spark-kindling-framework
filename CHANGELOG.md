@@ -33,6 +33,14 @@ All notable changes to spark-kindling are documented here.
   with it; a late real end still closes it under the same `episode_id` and
   emits the corrective determination event. A run whose evaluation time
   lies past the synthetic end no longer re-emits the unchanged episode row.
+- **Temporal: the chain's events output can be persisted again** (#411).
+  Writing or checkpointing the `temporal.chain.events.<id>` output failed
+  on Spark 3.5 and 4.0 with `NoSuchElementException: key not found:
+  subject_type#..` in `Union.rewriteConstraints`, because Spark carried
+  constraints onto the checkpointed strata that referenced attributes they
+  do not output. The chain now takes its internal checkpoints with
+  constraint propagation off for that call only, so they carry no
+  constraints; the session setting is restored right after.
 
 ## [0.14.3] - 2026-11-13
 
