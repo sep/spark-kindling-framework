@@ -166,7 +166,7 @@ def _conditions(spark, *, with_temperature_low=False):
 class _Graph:
     """Registered temporal declarations plus the services they resolve."""
 
-    def __init__(self, spark, stream_root, monkeypatch, config=None):
+    def __init__(self, spark, stream_root, monkeypatch, config=None, with_probe=False):
         from kindling.data_entities import DataEntityManager, DataEntityRegistry
         from kindling.data_pipes import DataPipesManager, DataPipesRegistry
         from kindling.entity_provider_current_view import CurrentViewEntityProvider
@@ -227,6 +227,24 @@ class _Graph:
             )
             def normalize(df):
                 return df
+
+            if with_probe:
+                # A second driving source for the same event type, with a
+                # same-named column of a different type (temperature is a
+                # string here), so the packed stream has to keep them apart.
+                @DataEvents.base_event(
+                    eventid="probe.base",
+                    input_entity_id="bronze.probe",
+                    subject_type="machine",
+                    subject_keys=["machine_id"],
+                    time_column="probe_ts",
+                    event_type="telemetry.observed",
+                    payload_columns=["temperature"],
+                    source_system="handheld-probe",
+                    use_watermark=True,
+                )
+                def normalize_probe(df):
+                    return df
 
             DataEvents.condition_engine(engineid="default")
             DataEpisodes.episode(
@@ -305,8 +323,9 @@ def _episode_key_rows(episodes_df):
     }
 
 
-def _run_batch_chain(graph, provider, telemetry):
-    """One batch chain run over ``telemetry``, persisted through ``provider``."""
+def _run_batch_chain(graph, provider, telemetry, **other_sources):
+    """One batch chain run over ``telemetry`` (and any other driving inputs,
+    keyed as the chain pipe names them), persisted through ``provider``."""
     episodes_entity = graph.entity("silver.episodes")
     prior = (
         provider.read_entity(episodes_entity)
@@ -315,7 +334,10 @@ def _run_batch_chain(graph, provider, telemetry):
     )
     conditions = graph.table("silver.conditions").filter("__is_current = true")
     events = graph.chain_events_pipe.execute(
-        bronze_telemetry=telemetry, silver_conditions_current=conditions, silver_episodes=prior
+        bronze_telemetry=telemetry,
+        silver_conditions_current=conditions,
+        silver_episodes=prior,
+        **other_sources,
     ).localCheckpoint(eager=True)
     episodes = graph.chain_episodes_pipe.execute(silver_events=events, silver_episodes=prior)
     provider.merge_to_entity(events, graph.entity("silver.events"))
@@ -351,6 +373,184 @@ def test_stream_matches_batch_chain_over_the_same_slices(spark, temp_dir, monkey
         "episode.temperature_high_active.closed",
         "condition.thermal_excursion.entered",
     } <= types
+
+
+PROBE_COLUMNS = ["machine_id", "probe_ts", "temperature"]
+T_LATER = datetime(2026, 7, 14, 12, 20, 0)
+
+# (telemetry rows, probe rows) per slice. machine-hot starts on telemetry and
+# ends on the probe; machine-late expires in slice 1 and its late real end
+# arrives from the probe in slice 2; slice 2 has no telemetry and slice 3 no
+# probe rows, so each source is absent from one micro-batch.
+TWO_SOURCE_SLICES = [
+    (
+        [("machine-hot", T0, 95.0), ("machine-late", T0, 95.0), ("machine-other", T_END, 70.0)],
+        [("machine-probe", T0, "96")],
+    ),
+    (
+        [],
+        [
+            ("machine-hot", T_END, "80"),
+            ("machine-late", T_END, "80"),
+            ("machine-probe", T_END, "81"),
+        ],
+    ),
+    (
+        [("machine-hot", T_LATER, 97.0)],
+        [],
+    ),
+]
+
+
+def _probe(spark, rows):
+    from pyspark.sql.types import StringType, StructField, StructType, TimestampType
+
+    schema = StructType(
+        [
+            StructField("machine_id", StringType()),
+            StructField("probe_ts", TimestampType()),
+            StructField("temperature", StringType()),
+        ]
+    )
+    return spark.createDataFrame(rows, schema)
+
+
+def _telemetry_typed(spark, rows):
+    from pyspark.sql.types import (
+        DoubleType,
+        StringType,
+        StructField,
+        StructType,
+        TimestampType,
+    )
+
+    schema = StructType(
+        [
+            StructField("machine_id", StringType()),
+            StructField("reading_ts", TimestampType()),
+            StructField("temperature", DoubleType()),
+        ]
+    )
+    return spark.createDataFrame(rows, schema)
+
+
+def test_two_source_stream_matches_batch_chain_over_the_same_slices(spark, temp_dir, monkeypatch):
+    """Two driving entities packed into one stream: the callback splits each
+    micro-batch back into its sources and matches the batch chain run over
+    the same slices, including slices where one source has no rows."""
+    from kindling_ext_temporal.streaming import pack_sources
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, with_probe=True)
+    graph.ingest(_conditions(spark))
+    batch_provider = _delta_provider(spark, temp_dir / "batch", monkeypatch)
+
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    driving = list(batch_fn.plan.driving_entity_ids)
+    assert sorted(driving) == ["bronze.probe", "bronze.telemetry"]
+
+    for batch_id, (telemetry_rows, probe_rows) in enumerate(TWO_SOURCE_SLICES):
+        telemetry = _telemetry_typed(spark, telemetry_rows)
+        probe = _probe(spark, probe_rows)
+        packed = pack_sources(driving, {"bronze.telemetry": telemetry, "bronze.probe": probe})
+        batch_fn(packed, batch_id)
+        # The batch chain's convention for a source with no rows in a run.
+        _run_batch_chain(
+            graph,
+            batch_provider,
+            telemetry if telemetry_rows else None,
+            bronze_probe=probe if probe_rows else None,
+        )
+
+    stream_events = graph.table("silver.events")
+    stream_episodes = graph.table("silver.episodes")
+    assert _events_key_rows(stream_events) == _events_key_rows(
+        graph.table("silver.events", batch_provider)
+    )
+    assert _episode_key_rows(stream_episodes) == _episode_key_rows(
+        graph.table("silver.episodes", batch_provider)
+    )
+
+    # Both sources reached the chain, and episodes paired across them.
+    assert {row.source_system for row in stream_events.collect()} >= {
+        "stream-test",
+        "handheld-probe",
+    }
+    by_subject = {}
+    for row in stream_episodes.collect():
+        by_subject.setdefault(row.subject_id, []).append((row.status, row.close_reason))
+    assert sorted(by_subject["machine-hot"]) == [("closed", "end_event"), ("open", None)]
+    assert by_subject["machine-late"] == [("closed", "end_event")]
+    assert by_subject["machine-probe"] == [("closed", "end_event")]
+    assert "machine-other" not in by_subject
+    assert any(
+        row.event_type == "episode.temperature_high_active.expired"
+        and row.subject_id == "machine-late"
+        for row in stream_events.collect()
+    )
+
+
+def test_two_source_stream_runs_end_to_end_through_the_streaming_starter(
+    spark, temp_dir, monkeypatch
+):
+    """Two Delta sources packed by the stream pipe's execute into one
+    streaming query; one availableNow run over a commit to each. Only the
+    final episodes are asserted: how Spark slices the two sources into
+    micro-batches is not fixed, and these outcomes don't depend on it."""
+    from kindling.entity_provider_registry import EntityProviderRegistry
+    from kindling.pipe_streaming import SimplePipeStreamStarter
+    from kindling_ext_temporal import collapse_temporal_stream
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, with_probe=True)
+    graph.ingest(_conditions(spark))
+    for entity_id, keys in (
+        ("bronze.telemetry", ["machine_id", "reading_ts"]),
+        ("bronze.probe", ["machine_id", "probe_ts"]),
+    ):
+        graph.entity_registry.register_entity(
+            entity_id,
+            name=entity_id.split(".")[1],
+            merge_columns=keys,
+            tags={"provider_type": "delta"},
+            schema=None,
+            partition_columns=[],
+        )
+    telemetry_rows = [row for rows, _ in TWO_SOURCE_SLICES[:2] for row in rows]
+    probe_rows = [row for _, rows in TWO_SOURCE_SLICES[:2] for row in rows]
+    for entity_id, frame in (
+        ("bronze.telemetry", _telemetry_typed(spark, telemetry_rows)),
+        ("bronze.probe", _probe(spark, probe_rows)),
+    ):
+        path = graph.provider.prepare_batch_read(graph.entity(entity_id)).table_path
+        frame.write.format("delta").mode("append").save(path)
+
+    cs = MagicMock()
+    cs.get.side_effect = lambda key, default=None: (
+        str(temp_dir / "checkpoints") if key == "kindling.storage.checkpoint_root" else default
+    )
+    with graph.di():
+        collapse_temporal_stream()
+        starter = SimplePipeStreamStarter(
+            cs,
+            graph.pipe_registry,
+            graph.services[EntityProviderRegistry],
+            graph.entity_registry,
+            MagicMock(),
+            _logger_provider(),
+        )
+        query = starter.start_pipe_stream(
+            "temporal.stream.default", options={"trigger": {"availableNow": True}}
+        )
+        query.awaitTermination()
+
+    episodes = {
+        row.subject_id: (row.status, row.close_reason)
+        for row in graph.table("silver.episodes").collect()
+    }
+    assert episodes == {
+        "machine-hot": ("closed", "end_event"),
+        "machine-late": ("closed", "end_event"),
+        "machine-probe": ("closed", "end_event"),
+    }
 
 
 def _snapshot(graph):

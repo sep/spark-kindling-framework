@@ -599,7 +599,9 @@ Differences from the plan as written:
   repeated batch, and a failure between the two merges), rules as data with
   a pinned retry, a no-DI run after a cloudpickle round trip, the start-time
   rejections, an end-to-end run through `SimplePipeStreamStarter`, and
-  pack/split schema round trips. The two-source parity fixture and the
+  pack/split schema round trips, and two driving sources: parity over
+  slices where each source is absent from one micro-batch, and an
+  end-to-end run that packs two Delta streams into one query. The
   per-platform system tests are still open. The Spark 4 lane found that
   the trigger's events checkpoint hit #411 too (Spark carried stale
   constraints onto checkpointed strata); the chain's `_checkpoint` now
