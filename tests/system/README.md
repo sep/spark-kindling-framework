@@ -173,6 +173,21 @@ KINDLING_DATABRICKS_SYSTEM_TEST_MODE=uc poe test-system --platform databricks --
 KINDLING_DATABRICKS_SYSTEM_TEST_MODE=classic poe test-system --platform databricks --test name_mapper
 ```
 
+### Temporal Streaming Driver Test (all platforms)
+
+`tests/system/extensions/temporal/test_temporal_streaming_platform.py`
+deploys `temporal-stream-test-app`, which starts `temporal.stream.default`
+through `SimplePipeStreamStarter` three times with an `availableNow`
+trigger over two Delta driving sources and asserts the episodes, the
+higher-order condition and the pinned batch manifest. Its tables are
+per-test (catalog tables under a test-id prefix on Databricks and Synapse,
+path-based Delta on Fabric). The driver ships in the temporal wheel, so run
+it against this checkout's wheels:
+
+```bash
+poe test-extension --extension temporal --platform fabric --test streaming_driver --deploy
+```
+
 ### Lakeflow Platform Tests (Databricks)
 
 `tests/system/extensions/databricks/` includes three Databricks-only Lakeflow

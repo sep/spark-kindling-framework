@@ -601,8 +601,11 @@ Differences from the plan as written:
   rejections, an end-to-end run through `SimplePipeStreamStarter`, and
   pack/split schema round trips, and two driving sources: parity over
   slices where each source is absent from one micro-batch, and an
-  end-to-end run that packs two Delta streams into one query. The
-  per-platform system tests are still open. The Spark 4 lane found that
+  end-to-end run that packs two Delta streams into one query. The system
+  test (`test_temporal_streaming_platform.py`, `temporal-stream-test-app`)
+  runs the stream pipe through the streaming starter on Databricks (Spark
+  Connect), Fabric and Synapse, three `availableNow` runs over the
+  two-source fixture. The Spark 4 lane found that
   the trigger's events checkpoint hit #411 too (Spark carried stale
   constraints onto checkpointed strata); the chain's `_checkpoint` now
   takes checkpoints with constraint propagation off for that call only,

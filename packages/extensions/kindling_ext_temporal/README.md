@@ -71,7 +71,9 @@ project's Kindling release.
   `tests/data-apps/temporal-test-app`) that validates the end-to-end flow,
   validated conditions ingestion with per-row quarantine, and cross-run
   late-end revision (two separate job executions over shared catalog
-  storage) on a real workspace.
+  storage) on a real workspace, and a streaming driver system test
+  (`tests/data-apps/temporal-stream-test-app`) that runs the stream pipe
+  over two Delta sources on Databricks, Fabric and Synapse.
 
 ## Chained execution
 
