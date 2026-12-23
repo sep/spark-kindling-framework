@@ -183,23 +183,6 @@ for entity_id, entity_schema, keys in (
     )
 
 
-class RegisteredTemporalEntityResolver(SimpleTemporalEntityResolver):
-    """Hands out the registered (per-test) temporal definitions.
-
-    ingest_conditions() writes through the resolver's definition, not the
-    registry's, so it gets this resolver explicitly.
-    """
-
-    def get_events_entity(self):
-        return entity_registry.get_entity_definition("silver.events")
-
-    def get_conditions_entity(self):
-        return entity_registry.get_entity_definition("silver.conditions")
-
-    def get_episodes_entity(self):
-        return entity_registry.get_entity_definition("silver.episodes")
-
-
 # ---------------------------------------------------------------------------
 # Temporal declarations
 # ---------------------------------------------------------------------------
@@ -367,9 +350,9 @@ def main():
         ref = _provider(entity_id)._get_table_reference(_entity(entity_id))
         _diag(f"table {entity_id}", ref.table_name or ref.table_path)
 
-    result = ingest_conditions(
-        _conditions_df(), resolver=RegisteredTemporalEntityResolver(), quarantine_entity_id=None
-    )
+    # Writes through the registered silver.conditions (gh#415), the
+    # definition the stream reads.
+    result = ingest_conditions(_conditions_df(), quarantine_entity_id=None)
     _check(
         "stream_conditions_ingested",
         result.ingested_count == 2 and not result.quarantined,

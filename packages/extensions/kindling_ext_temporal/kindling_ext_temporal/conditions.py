@@ -62,14 +62,42 @@ def _resolve_quarantine_entity_id() -> Optional[str]:
         return None
 
 
+def _registered_entity(entity_id):
+    """Return the app's registered definition for ``entity_id``, or None.
+
+    None means the id is not registered or no entity registry is available
+    (bare tests). Errors from the registry itself, such as a derived entity
+    whose source was never registered, propagate: falling back on them
+    would write to a location the registered entity does not read from.
+    """
+    try:
+        from kindling.data_entities import DataEntityRegistry
+        from kindling.injection import GlobalInjector
+
+        registry = GlobalInjector.get(DataEntityRegistry)
+    except Exception:  # noqa: BLE001 - registry unavailable in bare tests
+        return None
+    return registry.get_entity_definition(entity_id)
+
+
 def _conditions_entity(resolver=None):
+    """Resolve the conditions entity the chain reads from.
+
+    The resolver names the entity; an app that registered that id owns its
+    storage configuration (provider tags, table name, path), and the chain
+    and condition engine read the registered definition. The resolver's
+    definition is only the default for an unregistered id, as in
+    ``TemporalPipeTranslator.ensure_entity``.
+    """
     if resolver is None:
         from kindling.injection import GlobalInjector
 
         from .entities import TemporalEntityResolver
 
         resolver = GlobalInjector.get(TemporalEntityResolver)
-    return resolver.get_conditions_entity()
+    default = resolver.get_conditions_entity()
+    registered = _registered_entity(default.entityid)
+    return registered if registered is not None else default
 
 
 def _provider_for(entity):
@@ -86,17 +114,9 @@ def _quarantine_entity(quarantine_entity_id):
     (provider tags, paths); fabricating metadata here would silently write
     to a different location than the registered entity reads from.
     """
-    try:
-        from kindling.data_entities import DataEntityRegistry
-        from kindling.injection import GlobalInjector
-
-        registered = GlobalInjector.get(DataEntityRegistry).get_entity_definition(
-            quarantine_entity_id
-        )
-        if registered is not None:
-            return registered
-    except Exception:  # noqa: BLE001 - registry unavailable in bare tests
-        pass
+    registered = _registered_entity(quarantine_entity_id)
+    if registered is not None:
+        return registered
 
     from kindling.data_entities import EntityMetadata
 
@@ -191,6 +211,10 @@ def ingest_conditions(
     registry) and the `kindling.temporal.conditions.quarantine_entity_id`
     config key. Pass ``quarantine_entity_id=None`` to disable the quarantine
     write even when config names an entity.
+
+    Valid rows merge into the registered definition of the resolver's
+    conditions entity id when the app registered one, the definition the
+    chain reads; otherwise into the resolver's definition.
     """
     from .validation import ActiveSparkSqlExpressionParser
 

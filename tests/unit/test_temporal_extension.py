@@ -746,6 +746,65 @@ def test_conditions_ingestion_result_is_clean():
     assert ConditionsIngestionResult(ingested_count=0, quarantined=[object()]).is_clean is False
 
 
+# --- gh#415: ingest_conditions writes where the chain reads ------------------
+
+
+def _conditions_entity_with_registry(get_definition):
+    from kindling.data_entities import DataEntityRegistry
+    from kindling_ext_temporal import SimpleTemporalEntityResolver
+    from kindling_ext_temporal.conditions import _conditions_entity
+
+    entity_registry = Mock()
+    entity_registry.get_entity_definition.side_effect = get_definition
+
+    def _get(dep):
+        if dep is DataEntityRegistry:
+            return entity_registry
+        raise AssertionError(f"Unexpected service request: {dep}")
+
+    with patch("kindling.injection.GlobalInjector.get", side_effect=_get):
+        return _conditions_entity(SimpleTemporalEntityResolver())
+
+
+def test_conditions_entity_prefers_the_registered_definition():
+    registered = Mock(entityid="silver.conditions")
+
+    entity = _conditions_entity_with_registry(
+        lambda entity_id: registered if entity_id == "silver.conditions" else None
+    )
+
+    assert entity is registered
+
+
+def test_conditions_entity_falls_back_to_the_resolver_when_unregistered():
+    entity = _conditions_entity_with_registry(lambda entity_id: None)
+
+    assert entity.entityid == "silver.conditions"
+    assert entity.tags.get("temporal.kind") == "conditions"
+
+
+def test_conditions_entity_falls_back_to_the_resolver_without_a_registry():
+    from kindling_ext_temporal import SimpleTemporalEntityResolver
+    from kindling_ext_temporal.conditions import _conditions_entity
+
+    with patch("kindling.injection.GlobalInjector.get", side_effect=RuntimeError("no injector")):
+        entity = _conditions_entity(SimpleTemporalEntityResolver())
+
+    assert entity.entityid == "silver.conditions"
+
+
+def test_conditions_entity_registry_errors_propagate():
+    """A pending derivation must not fall back to the resolver default: that
+    would write to a location the registered entity does not read from."""
+    from kindling.data_entities import DerivationError
+
+    def _pending(entity_id):
+        raise DerivationError(f"Entity '{entity_id}' is not available")
+
+    with pytest.raises(DerivationError):
+        _conditions_entity_with_registry(_pending)
+
+
 # --- gh#222: registry-declared temporal conditions ---------------------------
 
 
