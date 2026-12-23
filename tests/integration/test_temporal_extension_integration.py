@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from pyspark.sql import SparkSession
@@ -1178,6 +1178,64 @@ def test_ingest_conditions_upserts_valid_rows_and_quarantines_invalid(spark):
     assert quarantine_rows[0].errors
     assert quarantine_rows[0].raw_row
     assert quarantine_rows[0].quarantined_at is not None
+
+
+@pytest.mark.requires_spark
+def test_ingest_conditions_merges_into_the_registered_conditions_entity(spark):
+    """gh#415: an app that registered silver.conditions with its own storage
+    tags gets the rules merged there, where the chain reads them, not into
+    the resolver's default definition."""
+    from dataclasses import replace
+
+    from kindling.data_entities import DataEntityRegistry
+    from kindling_ext_temporal import SimpleTemporalEntityResolver, ingest_conditions
+
+    resolver = SimpleTemporalEntityResolver()
+    default = resolver.get_conditions_entity()
+    registered = replace(
+        default,
+        tags={**default.tags, "provider.table_name": "app_schema.app_conditions"},
+    )
+    entity_registry = Mock()
+    entity_registry.get_entity_definition.side_effect = lambda entity_id: (
+        registered if entity_id == default.entityid else None
+    )
+
+    def _get(dep):
+        if dep is DataEntityRegistry:
+            return entity_registry
+        raise AssertionError(f"Unexpected service request: {dep}")
+
+    rows = [
+        (
+            "condition.temperature_high",
+            ["telemetry.observed"],
+            "machine",
+            {
+                "enter_when": "cast(payload['temperature'] as double) > 90",
+                "exit_when": "cast(payload['temperature'] as double) <= 90",
+            },
+            True,
+            datetime(2026, 7, 14, 12, 0, 0),
+            None,
+        ),
+    ]
+    provider = _RecordingProvider()
+
+    with patch("kindling.injection.GlobalInjector.get", side_effect=_get):
+        result = ingest_conditions(
+            _conditions_rows_df(spark, rows),
+            resolver=resolver,
+            provider_factory=lambda entity: provider,
+            quarantine_entity_id=None,
+        )
+
+    assert result.ingested_count == 1
+    [(merged_df, merged_entity)] = provider.merged
+    assert merged_entity is registered
+    assert merged_entity.tags["provider.table_name"] == "app_schema.app_conditions"
+    assert [row.condition_id for row in merged_df.collect()] == ["condition.temperature_high"]
+    entity_registry.get_entity_definition.assert_called_once_with("silver.conditions")
 
 
 @pytest.mark.requires_spark

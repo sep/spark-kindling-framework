@@ -63,9 +63,10 @@ project's Kindling release.
   and appended to
   `kindling.temporal.conditions.quarantine_entity_id` when configured), and
   upserts the well-formed rows — including disabled ones — through the
-  conditions entity's SCD2 merge; `validated_conditions_transform` gates a
-  `FileIngestion` file-drop entry with the same validation, rejecting a file
-  whole on any invalid row;
+  conditions entity's SCD2 merge (the app's registered definition of the
+  conditions entity when it registered one, the same one the chain reads);
+  `validated_conditions_transform` gates a `FileIngestion` file-drop entry
+  with the same validation, rejecting a file whole on any invalid row;
 - unit, integration, and system coverage for the first executable slice,
   including a Databricks system test (`tests/system/extensions/temporal/`,
   `tests/data-apps/temporal-test-app`) that validates the end-to-end flow,

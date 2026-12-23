@@ -51,6 +51,12 @@ All notable changes to spark-kindling are documented here.
   do not output. The chain now takes its internal checkpoints with
   constraint propagation off for that call only, so they carry no
   constraints; the session setting is restored right after.
+- **Temporal: `ingest_conditions` writes where the chain reads** (#415). An
+  app that registered the conditions entity itself, with its own provider
+  tags, table name or path, had its rules merged into the resolver's default
+  definition instead, so the chain and the condition engine read an empty
+  table and nothing reported an error. The merge now goes to the registered
+  definition when there is one, as the quarantine write already did.
 
 ## [0.14.3] - 2026-11-13
 
