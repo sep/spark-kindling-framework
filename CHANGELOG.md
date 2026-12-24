@@ -2,7 +2,7 @@
 
 All notable changes to spark-kindling are documented here.
 
-## Unreleased
+## [0.14.4] - 2026-12-23
 
 ### Added
 
@@ -30,6 +30,12 @@ All notable changes to spark-kindling are documented here.
   ticks (expiry with no new data still needs a scheduled batch run) and
   cursor handoff between the batch chain and the stream. The stream and the
   batch chain must not run against the same tables at once.
+
+### Changed
+
+- **Temporal extension 0.14.2 requires `spark-kindling` 0.14.4 or later.**
+  Its streaming driver uses the streaming sink and prepared Delta merges
+  and reads added to the runtime in 0.14.4.
 
 ### Fixed
 
