@@ -2,6 +2,19 @@
 
 All notable changes to spark-kindling are documented here.
 
+## Unreleased
+
+### Changed
+
+- **Source distributions are pax tar archives.** PyPI warned that it will
+  require sdists in the pax tar format; `uv_build` before 0.14 wrote GNU tar
+  headers, so every 0.14.4 sdist was GNU. All packages now build with
+  `uv_build>=0.14,<0.15`, and `poe build` fails if an sdist is not pax.
+  Because the rebuilt sdists differ from the ones on PyPI, the published
+  extensions get patch versions: SDP and Databricks 0.14.3, Cosmos DB and
+  OpenTelemetry Azure 0.14.2, Temporal 0.14.3. No code changed; wheels are
+  unaffected apart from their recorded generator version.
+
 ## [0.14.4] - 2026-12-23
 
 ### Added

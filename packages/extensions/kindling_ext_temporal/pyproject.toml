@@ -1,10 +1,10 @@
 [build-system]
-requires = ["uv_build>=0.12.20,<0.14"]
+requires = ["uv_build>=0.14,<0.15"]
 build-backend = "uv_build"
 
 [project]
 name = "spark-kindling-ext-temporal"
-version = "0.14.2"
+version = "0.14.3"
 description = "Temporal event, condition, and episode primitives for Kindling"
 authors = [{name = "SEP Engineering", email = "engineering@sep.com"}]
 license = "MIT"

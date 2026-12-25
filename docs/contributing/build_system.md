@@ -88,8 +88,12 @@ the `spark_kindling.platforms` entry-point group.
 
 - Every `pyproject.toml` (root, `packages/kindling_cli`, `packages/kindling_sdk`,
   `packages/extensions/*`) is a PEP 621 `[project]` table built by `uv_build`
-  (`requires = ["uv_build>=0.12.20,<0.14"]`), with `[tool.uv.build-backend]`
-  naming the module and its root.
+  (`requires = ["uv_build>=0.14,<0.15"]`), with `[tool.uv.build-backend]`
+  naming the module and its root. `uv_build` 0.14 is the floor because
+  older versions write the sdist with GNU tar headers, and PyPI will
+  require pax-format sdists. `poe build` fails if any sdist in `dist/` is
+  not pax, and a unit test (`tests/unit/test_pypi_publishing.py`) checks
+  the pin in every package.
 - `[project.optional-dependencies]` holds the platform extras;
   `[project.entry-points."spark_kindling.platforms"]` the platform modules.
 - The root is a uv workspace: `packages/kindling_cli` and

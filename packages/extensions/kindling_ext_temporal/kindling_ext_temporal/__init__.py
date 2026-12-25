@@ -91,7 +91,7 @@ __all__ = [
     "validated_conditions_transform",
 ]
 
-__version__ = "0.14.2"
+__version__ = "0.14.3"
 
 
 def _register_services():
