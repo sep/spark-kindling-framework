@@ -25,7 +25,7 @@ from kindling_ext_databricks.lakeflow_app_selector import (
     declare_from_pipeline_config,
 )
 
-__version__ = "0.14.2"
+__version__ = "0.14.3"
 
 __all__ = [
     "DatabricksSdpEngine",

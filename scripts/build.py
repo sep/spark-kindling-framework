@@ -15,6 +15,7 @@ Replaces the pre-rename three-wheel-per-platform build; users now install
 picking between three separate distributions.
 """
 
+import gzip
 import re
 import shutil
 import subprocess
@@ -54,6 +55,38 @@ PLATFORM_FILES_TO_REMOVE = {
         "kindling/platform_standalone.py",
     ],
 }
+
+
+# Every tar header of a pax (POSIX.1-2001) archive carries the POSIX ustar
+# magic; GNU tar writes "ustar  \0" instead. PyPI will require pax sdists, and
+# uv_build writes them from 0.14 (the build-system pin), GNU headers before.
+_POSIX_TAR_MAGIC = b"ustar\x0000"
+_TAR_BLOCK = 512
+
+
+def tar_header_magics(archive: Path) -> set[bytes]:
+    """The magic field (bytes 257-264) of every header in a .tar.gz archive."""
+    with gzip.open(archive) as stream:
+        data = stream.read()
+    magics: set[bytes] = set()
+    offset = 0
+    while offset + _TAR_BLOCK <= len(data):
+        header = data[offset : offset + _TAR_BLOCK]
+        if header == bytes(_TAR_BLOCK):
+            break
+        magics.add(header[257:265])
+        size = int(header[124:136].split(b"\0")[0].strip() or b"0", 8)
+        offset += _TAR_BLOCK + -(-size // _TAR_BLOCK) * _TAR_BLOCK
+    return magics
+
+
+def non_pax_sdists(dist_dir: Path) -> list[str]:
+    """Names of the sdists in dist_dir that are not pax-format archives."""
+    return [
+        sdist.name
+        for sdist in sorted(dist_dir.glob("*.tar.gz"))
+        if tar_header_magics(sdist) != {_POSIX_TAR_MAGIC}
+    ]
 
 
 def get_version_from_pyproject() -> str:
@@ -166,6 +199,14 @@ def main():
 
     if not all(r[3] for r in results):
         print("\n❌ Some builds failed")
+        sys.exit(1)
+
+    non_pax = non_pax_sdists(DIST_DIR)
+    if non_pax:
+        print("\n❌ Source distributions not in pax tar format (PyPI will reject them):")
+        for name in non_pax:
+            print(f"   {name}")
+        print('   Pin requires = ["uv_build>=0.14,<0.15"] in each package\'s [build-system].')
         sys.exit(1)
 
     print("\n💡 Install examples:")
