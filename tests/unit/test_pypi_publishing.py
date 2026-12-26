@@ -100,3 +100,64 @@ def test_unofficial_name_is_never_pinned_from_pypi(monkeypatch, tmp_path):
         )
         assert pinned == "github"
         assert commands == [["uv", "add", url]]
+
+
+# --- sdists must be pax tar archives ---------------------------------------
+
+_build_spec = importlib.util.spec_from_file_location(
+    "build_script", _REPO_ROOT / "scripts" / "build.py"
+)
+build_script = importlib.util.module_from_spec(_build_spec)
+_build_spec.loader.exec_module(build_script)
+
+
+def _sdist(path: Path, tar_format) -> Path:
+    """A .tar.gz with a long member name, which needs an extended header in
+    pax (typeflag x) and GNU (typeflag L) formats alike."""
+    import tarfile
+
+    long_name = "pkg-1.0/" + "/".join(["deeply_nested_directory"] * 6) + "/module.py"
+    with tarfile.open(path, "w:gz", format=tar_format) as archive:
+        for name, payload in (("pkg-1.0/PKG-INFO", b"Name: pkg\n"), (long_name, b"x = 1\n")):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return path
+
+
+def test_non_pax_sdists_flags_only_gnu_archives(tmp_path):
+    import tarfile
+
+    _sdist(tmp_path / "pax-1.0.tar.gz", tarfile.PAX_FORMAT)
+    _sdist(tmp_path / "gnu-1.0.tar.gz", tarfile.GNU_FORMAT)
+    (tmp_path / "pkg-1.0-py3-none-any.whl").write_bytes(b"not a tar")
+
+    assert build_script.non_pax_sdists(tmp_path) == ["gnu-1.0.tar.gz"]
+
+
+def test_plain_ustar_sdist_counts_as_pax(tmp_path):
+    """A ustar archive without extended headers is a valid pax archive."""
+    import tarfile
+
+    path = tmp_path / "ustar-1.0.tar.gz"
+    with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+        info = tarfile.TarInfo("ustar-1.0/PKG-INFO")
+        info.size = 0
+        archive.addfile(info, io.BytesIO(b""))
+
+    assert build_script.non_pax_sdists(tmp_path) == []
+
+
+def test_every_built_package_pins_a_pax_writing_uv_build():
+    """uv_build below 0.14 writes GNU tar headers into the sdist; PyPI will
+    reject those. build.py fails on them, this catches the pin sooner."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+
+    package_dirs = [Path(".")] + list(build_script.DESIGN_TIME_PACKAGE_DIRS)
+    for package_dir in package_dirs:
+        pyproject = _REPO_ROOT / package_dir / "pyproject.toml"
+        requires = tomllib.loads(pyproject.read_text())["build-system"]["requires"]
+        assert requires == ["uv_build>=0.14,<0.15"], pyproject

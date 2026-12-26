@@ -5,6 +5,13 @@ All notable changes to the kindling-ext-otel-azure extension will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - Unreleased
+
+### Changed
+- Packaging only: built with `uv_build` 0.14 (`requires =
+  ["uv_build>=0.14,<0.15"]`), so the sdist is a pax tar archive as PyPI
+  will require. No code changed.
+
 ## [0.14.1] - 2026-11-13
 
 ### Changed
