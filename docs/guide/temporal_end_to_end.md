@@ -181,9 +181,10 @@ run_streaming_app(["temporal.stream.default"], streaming_options={
 ```
 
 Each micro-batch runs the whole chain and writes events, then episodes. Run
-the stream or the batch chain for these tables, never both. A stream
-evaluates expiry only when data arrives (idle ticks are not implemented
-yet), and `kindling.temporal.evaluation_time` must be unset. Run the gold
+the stream or the batch chain for these tables, never both. By default a
+stream evaluates expiry only when data arrives; set
+`kindling.temporal.streaming.tick.enabled: true` to expire stale episodes
+on idle triggers too. `kindling.temporal.evaluation_time` must be unset. Run the gold
 pipe on its own schedule; it reads the episodes table as usual. The
 extension README's "Streaming execution" section lists the remaining
 limits.

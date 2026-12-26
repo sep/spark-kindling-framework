@@ -143,11 +143,26 @@ Rules for the streaming pipe:
   writes through the registered definitions of the events and episodes
   entities, so an app's own registration (destination, provider,
   `read_only`) applies, as it does for the batch chain.
-- Not yet: idle ticks (an open episode expires only when a later micro-batch
-  arrives, so expiry with zero arrivals still needs a scheduled batch run with
-  an explicit evaluation time), and cursor handoff between the batch chain and
-  the stream (switching drivers reprocesses from the new driver's own start
-  position; the merges make that correct but not cheap).
+- Idle ticks are opt-in (`kindling.temporal.streaming.tick.enabled`). With
+  them on, the stream also reads a `rate-micro-batch` source, so a trigger
+  fires at the trigger interval even when no data arrives. A trigger with
+  only the tick row evaluates expiry at the wall clock minus
+  `kindling.temporal.streaming.tick.lateness_seconds`, pinned per
+  micro-batch so a retry uses the same instant, and writes only episodes
+  whose state changed (in practice, new expiries and their `.expired`
+  events). A trigger with data ignores the tick row. With ticks off, an open
+  episode expires only when a later micro-batch arrives. Ticks are for
+  processing-time triggers: an `availableNow` run gets a single tick row.
+  Turning ticks on or off changes the query's sources, so it needs a new
+  checkpoint.
+- Expiry windows must be longer than a micro-batch: a real end in flight
+  waits at least one batch, so a shorter window expires episodes whose end
+  is on its way (each costs an `.expired` and a corrective `.closed` event).
+  The stream logs a warning when a batch takes longer than the shortest
+  `expires_after_seconds` among the chain's episodes.
+- Not yet: cursor handoff between the batch chain and the stream (switching
+  drivers reprocesses from the new driver's own start position; the merges
+  make that correct but not cheap).
 
 ## Configuration
 
@@ -166,6 +181,12 @@ Rules for the streaming pipe:
 - `kindling.temporal.max_generations` — cap on the chained lowering's
   feedback iterations (default 10); the chain stops earlier on quiescence. A
   per-execution `temporal_max_generations` keyword argument overrides it.
+- `kindling.temporal.streaming.tick.enabled` — add idle ticks to the stream
+  pipe, so expiry is evaluated even when no data arrives (default `false`).
+- `kindling.temporal.streaming.tick.lateness_seconds` — seconds subtracted
+  from the wall clock on a tick-only trigger (default `0`). Set it to the
+  sources' typical end-to-end lag, so an episode whose real end is in flight
+  is not expired first.
 
 ## Revision semantics
 
@@ -214,7 +235,7 @@ do not create a different episode identity.
 - revision of episodes closed by a real end event (a later-arriving end
   earlier than the accepted one never re-pairs a closed episode);
 - late-event grace windows, watermarks, and replay/backfill semantics;
-- streaming idle ticks and batch/stream cursor handoff (Phase 2 of
+- batch/stream cursor handoff (Phase 2 of
   `docs/proposals/temporal_streaming_driver.md`), and a sub-second stateful
   streaming tier;
 - multi-generation orchestration beyond one condition-engine pass;

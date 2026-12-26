@@ -782,3 +782,204 @@ def test_packing_round_trips_each_sources_schema_exactly(spark):
     assert frames["src.b"].schema == schema_b
     assert frames["src.a"].collect() == a.collect()
     assert frames["src.b"].collect() == b.collect()
+
+
+# --- Idle ticks (#397, Phase 2) ---------------------------------------------
+
+TICKS_ON = {"kindling.temporal.streaming.tick.enabled": "true"}
+
+
+def _ticked(spark, rows):
+    """One packed micro-batch: the telemetry rows plus a tick row, as the
+    stream pipe builds it when ticks are on. ``rows=[]`` is a tick-only
+    trigger."""
+    from kindling_ext_temporal.streaming import pack_sources
+
+    return pack_sources(
+        ["bronze.telemetry"],
+        {"bronze.telemetry": _telemetry_typed(spark, rows)},
+        tick=spark.range(1),
+    )
+
+
+def _clock(monkeypatch, naive_local):
+    """Pin the driver's wall clock. Test timestamps are naive, which PySpark
+    reads as local time, so the clock is the same local instant."""
+    from datetime import timezone
+
+    from kindling_ext_temporal import streaming
+
+    instant = naive_local.astimezone(timezone.utc)
+    monkeypatch.setattr(streaming, "_wall_clock_now", lambda: instant)
+
+
+def _hot_episode(graph):
+    [row] = [r for r in graph.table("silver.episodes").collect() if r.subject_id == "machine-hot"]
+    return row
+
+
+def _event_types(graph):
+    return [row.event_type for row in graph.table("silver.events").collect()]
+
+
+def _table_version(spark, graph, entity_id):
+    reader = graph.provider.prepare_batch_read(graph.entity(entity_id))
+    return reader.current_version(spark)
+
+
+def test_tick_only_trigger_expires_an_open_episode_once_its_horizon_passes(
+    spark, temp_dir, monkeypatch
+):
+    from datetime import timedelta
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=TICKS_ON)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    assert batch_fn.plan.tick_enabled
+
+    # A data trigger ignores its tick row: no evaluation time, so the open
+    # episode is not expired against the wall clock.
+    _clock(monkeypatch, T0 + timedelta(days=30))
+    batch_fn(_ticked(spark, [("machine-hot", T0, 95.0)]), 0)
+    opened = _hot_episode(graph)
+    assert opened.status == "open"
+
+    # Before the expiry horizon (start + 300 s) a tick-only trigger writes
+    # nothing: no event, no episode rewrite, no new table version.
+    versions = (
+        _table_version(spark, graph, "silver.events"),
+        _table_version(spark, graph, "silver.episodes"),
+    )
+    _clock(monkeypatch, T0 + timedelta(seconds=60))
+    batch_fn(_ticked(spark, []), 1)
+    assert _hot_episode(graph).updated_at == opened.updated_at
+    assert (
+        _table_version(spark, graph, "silver.events"),
+        _table_version(spark, graph, "silver.episodes"),
+    ) == versions
+
+    # A retry of that tick after the clock moved past the horizon keeps the
+    # instant its first attempt pinned.
+    _clock(monkeypatch, T0 + timedelta(seconds=400))
+    batch_fn(_ticked(spark, []), 1)
+    assert _hot_episode(graph).status == "open"
+
+    # The next tick evaluates at the new instant and expires the episode.
+    batch_fn(_ticked(spark, []), 2)
+    expired = _hot_episode(graph)
+    assert (expired.status, expired.end_event_synthetic) == ("expired", True)
+    assert "episode.temperature_high_active.expired" in _event_types(graph)
+
+
+def test_tick_lateness_holds_back_the_evaluation_instant(spark, temp_dir, monkeypatch):
+    from datetime import timedelta
+
+    config = {**TICKS_ON, "kindling.temporal.streaming.tick.lateness_seconds": "200"}
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=config)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_ticked(spark, [("machine-hot", T0, 95.0)]), 0)
+
+    # 400 s after the start, minus 200 s of lateness, is inside the window.
+    _clock(monkeypatch, T0 + timedelta(seconds=400))
+    batch_fn(_ticked(spark, []), 1)
+    assert _hot_episode(graph).status == "open"
+
+    _clock(monkeypatch, T0 + timedelta(seconds=501))
+    batch_fn(_ticked(spark, []), 2)
+    assert _hot_episode(graph).status == "expired"
+
+
+def test_tick_expiry_survives_an_earlier_horizon_and_yields_to_a_late_real_end(
+    spark, temp_dir, monkeypatch
+):
+    from datetime import timedelta
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=TICKS_ON)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_ticked(spark, [("machine-hot", T0, 95.0)]), 0)
+    _clock(monkeypatch, T0 + timedelta(seconds=400))
+    batch_fn(_ticked(spark, []), 1)
+    expired = _hot_episode(graph)
+    assert expired.status == "expired"
+
+    # An unrelated subject's late event: this data trigger's horizon (its
+    # max event_ts) is earlier than the tick instant. The episode stays
+    # expired (#399).
+    batch_fn(_ticked(spark, [("machine-other", T0 + timedelta(seconds=30), 70.0)]), 2)
+    assert _hot_episode(graph).status == "expired"
+
+    # The episode's late real end still closes it, under the same id, and
+    # appends the corrective determination event.
+    batch_fn(_ticked(spark, [("machine-hot", T_END, 80.0)]), 3)
+    closed = _hot_episode(graph)
+    assert (closed.episode_id, closed.status, closed.close_reason) == (
+        expired.episode_id,
+        "closed",
+        "end_event",
+    )
+    types = _event_types(graph)
+    assert "episode.temperature_high_active.expired" in types
+    assert "episode.temperature_high_active.closed" in types
+
+
+def test_ticks_expire_an_episode_with_no_new_data_through_the_streaming_starter(
+    spark, temp_dir, monkeypatch
+):
+    """A processing-time query with ticks on: the first trigger carries the
+    data, a later tick-only trigger expires the episode at the real wall
+    clock (months after the test's event times)."""
+    import time
+
+    from kindling.entity_provider_registry import EntityProviderRegistry
+    from kindling.pipe_streaming import SimplePipeStreamStarter
+    from kindling_ext_temporal import collapse_temporal_stream
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=TICKS_ON)
+    graph.ingest(_conditions(spark))
+    graph.entity_registry.register_entity(
+        "bronze.telemetry",
+        name="telemetry",
+        merge_columns=["machine_id", "reading_ts"],
+        tags={"provider_type": "delta"},
+        schema=None,
+        partition_columns=[],
+    )
+    source_path = graph.provider.prepare_batch_read(graph.entity("bronze.telemetry")).table_path
+    _telemetry_typed(spark, [("machine-hot", T0, 95.0)]).write.format("delta").save(source_path)
+
+    cs = MagicMock()
+    cs.get.side_effect = lambda key, default=None: (
+        str(temp_dir / "checkpoints") if key == "kindling.storage.checkpoint_root" else default
+    )
+    with graph.di():
+        collapse_temporal_stream()
+        starter = SimplePipeStreamStarter(
+            cs,
+            graph.pipe_registry,
+            graph.services[EntityProviderRegistry],
+            graph.entity_registry,
+            MagicMock(),
+            _logger_provider(),
+        )
+        query = starter.start_pipe_stream(
+            "temporal.stream.default", options={"trigger": {"processingTime": "1 second"}}
+        )
+    try:
+        deadline = time.monotonic() + 180
+        status = None
+        while time.monotonic() < deadline:
+            assert query.exception() is None, query.exception()
+            episodes_entity = graph.entity("silver.episodes")
+            if graph.provider.check_entity_exists(episodes_entity):
+                rows = graph.table("silver.episodes").collect()
+                status = rows[0].status if rows else None
+                if status == "expired":
+                    break
+            time.sleep(1)
+    finally:
+        query.stop()
+
+    assert status == "expired"
+    assert "episode.temperature_high_active.expired" in _event_types(graph)

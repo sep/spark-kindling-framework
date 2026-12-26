@@ -8,8 +8,8 @@ relevant, what the streaming driver changes. The streaming driver is a
 `foreachBatch` driver around this same engine, not a second implementation.
 Its design is
 [temporal_streaming_driver.md](../proposals/temporal_streaming_driver.md);
-Phase 1 (data-triggered micro-batches) is implemented, idle ticks and
-batch/stream cursor handoff are not yet.
+data-triggered micro-batches and opt-in idle ticks are implemented, and
+the batch/stream cursor handoff is not yet.
 
 ## One engine, two drivers
 
@@ -140,10 +140,15 @@ current lifecycle state.
 - **Expiration with zero arrivals**: synthetic boundaries only fire when
   something evaluates the engine. With no new events, run the episode pipes
   on a scheduler tick with an explicit evaluation time (config or
-  parameter). The streaming driver has the same need: Spark runs no
-  micro-batch without new data, and opt-in idle ticks are Phase 2 of the
-  proposal. Until then, schedule a batch run with an explicit evaluation
-  time while the stream is stopped, or let the next arrival close them.
+  parameter). The streaming driver solves it with opt-in idle ticks
+  (`kindling.temporal.streaming.tick.enabled`): a tick-only micro-batch
+  evaluates expiry at the wall clock minus
+  `kindling.temporal.streaming.tick.lateness_seconds`, pinned per batch, and
+  writes only the episodes it changes. Processing-time expiry can expire an
+  episode whose real end is in flight; the late real end then supersedes the
+  synthetic one, as above. Without ticks, Spark runs no micro-batch without
+  new data, so expiry waits for the next arrival or a batch run with an
+  explicit evaluation time while the stream is stopped.
 - **Sub-second latency**: out of contract; the proposal tiers it as an
   opt-in stateful-streaming optimization for specific conditions, not the
   default model.

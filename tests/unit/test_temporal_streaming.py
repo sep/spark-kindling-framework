@@ -125,7 +125,7 @@ def _declarations(events_entity, episodes_entity):
     return ChainDeclarations(
         chainid="default",
         base_defs=[],
-        episode_defs=[MagicMock(name="episode")],
+        episode_defs=[MagicMock(name="episode", expires_after_seconds=300)],
         driving_entity_ids=["bronze.telemetry"],
         has_table_engine=False,
         has_registry_engine=False,
@@ -191,6 +191,87 @@ def test_trigger_plan_rejects_a_derived_output_entity(derived_id):
     with _plan_services(registry, provider), pytest.raises(TypeError, match="derived dataset"):
         build_trigger_plan(decl, "/chk/temporal.stream.default")
     provider.prepare_batch_merge.assert_not_called()
+
+
+def _plan_with_config(config):
+    """build_trigger_plan with config values, everything else mocked."""
+    from kindling.data_entities import DataEntityManager, DataEntityRegistry
+    from kindling.entity_provider_delta import DeltaEntityProvider
+    from kindling.entity_provider_registry import EntityProviderRegistry
+    from kindling.spark_config import ConfigService
+    from kindling_ext_temporal.streaming import build_trigger_plan
+
+    registry = DataEntityManager()
+    for entityid in ("silver.events", "silver.episodes"):
+        _register(registry, entityid)
+    provider_registry = MagicMock(spec=EntityProviderRegistry)
+    provider_registry.get_provider_for_entity.return_value = MagicMock(spec=DeltaEntityProvider)
+    config_service = MagicMock(spec=ConfigService)
+    config_service.get.side_effect = lambda key, default=None: config.get(key, default)
+    services = {
+        DataEntityRegistry: registry,
+        EntityProviderRegistry: provider_registry,
+        ConfigService: config_service,
+    }
+    decl = _declarations(_resolver_default("silver.events"), _resolver_default("silver.episodes"))
+    with patch("kindling.injection.GlobalInjector.get", side_effect=services.__getitem__):
+        return build_trigger_plan(decl, "/chk/temporal.stream.default")
+
+
+def test_ticks_are_off_by_default_and_a_single_source_stays_unpacked():
+    plan = _plan_with_config({})
+
+    assert plan.tick_enabled is False
+    assert plan.tick_lateness_seconds == 0
+    assert plan.packed is False
+    assert plan.shortest_expiry_seconds == 300
+
+
+def test_tick_settings_reach_the_plan_and_pack_a_single_source():
+    plan = _plan_with_config(
+        {
+            "kindling.temporal.streaming.tick.enabled": "true",
+            "kindling.temporal.streaming.tick.lateness_seconds": "30",
+        }
+    )
+
+    assert plan.tick_enabled is True
+    assert plan.tick_lateness_seconds == 30
+    assert plan.packed is True
+
+
+@pytest.mark.parametrize("lateness", ["-1", "soon", "1.5"])
+def test_malformed_tick_lateness_is_rejected_at_query_start(lateness):
+    with pytest.raises(ValueError, match="lateness_seconds"):
+        _plan_with_config({"kindling.temporal.streaming.tick.lateness_seconds": lateness})
+
+
+def test_tick_instant_is_wall_clock_minus_lateness_in_whole_seconds():
+    from datetime import datetime, timezone
+
+    from kindling_ext_temporal import streaming
+
+    plan = MagicMock(tick_lateness_seconds=30)
+    now = datetime(2026, 12, 26, 12, 0, 10, 987654, tzinfo=timezone.utc)
+    with patch.object(streaming, "_wall_clock_now", return_value=now):
+        epoch_seconds = streaming._tick_evaluation_epoch_seconds(plan)
+
+    assert datetime.fromtimestamp(epoch_seconds, tz=timezone.utc) == datetime(
+        2026, 12, 26, 11, 59, 40, tzinfo=timezone.utc
+    )
+
+
+def test_a_batch_slower_than_the_shortest_expiry_logs_a_warning(caplog):
+    from kindling_ext_temporal.streaming import _warn_if_slower_than_expiry
+
+    plan = MagicMock(chainid="default", shortest_expiry_seconds=90)
+    with caplog.at_level("WARNING", logger="kindling_ext_temporal.streaming"):
+        _warn_if_slower_than_expiry(plan, 3, 60.0)
+        assert caplog.records == []
+        _warn_if_slower_than_expiry(plan, 4, 122.0)
+
+    assert len(caplog.records) == 1
+    assert "batch 4 took 122 s" in caplog.records[0].getMessage()
 
 
 def test_single_source_is_not_packed():

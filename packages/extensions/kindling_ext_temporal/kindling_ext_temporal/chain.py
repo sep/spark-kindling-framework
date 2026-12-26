@@ -186,6 +186,7 @@ def compute_chain_events(
     priors: Dict[str, Any],
     evaluation_time: Any,
     max_generations: int,
+    empty_stratum: Any = None,
 ):
     """The events chain computation over one bounded slice, with no DI.
 
@@ -206,6 +207,11 @@ def compute_chain_events(
     ``evaluation_time``
         explicit evaluation instant, or ``None`` for the slice's max
         ``event_ts``.
+    ``empty_stratum``
+        an empty frame with the events schema, used as the base stratum when
+        ``source_frames`` is empty. The streaming driver passes it on an
+        idle tick, where only the determination pass over the priors runs:
+        that pass is the expiry sweep.
 
     Computes base envelopes, then loops condition boundary passes over the
     newest stratum and determination events over the accumulated union
@@ -219,21 +225,26 @@ def compute_chain_events(
         key=lambda metadata: driving_entity_ids.index(metadata.input_entity_id),
     )
 
-    stratum = _checkpoint(
-        _union(
-            [
-                TemporalPipeTranslator.select_event_envelope(
-                    (
-                        metadata.transform(source_frames[metadata.input_entity_id])
-                        if metadata.transform
-                        else source_frames[metadata.input_entity_id]
-                    ),
-                    metadata,
-                )
-                for metadata in ordered_defs
-            ]
+    envelopes = [
+        TemporalPipeTranslator.select_event_envelope(
+            (
+                metadata.transform(source_frames[metadata.input_entity_id])
+                if metadata.transform
+                else source_frames[metadata.input_entity_id]
+            ),
+            metadata,
         )
-    )
+        for metadata in ordered_defs
+    ]
+    if envelopes:
+        stratum = _checkpoint(_union(envelopes))
+    elif empty_stratum is not None:
+        stratum = empty_stratum
+    else:
+        raise ValueError(
+            "compute_chain_events needs at least one source frame, or an "
+            "empty_stratum for a trigger with no source rows"
+        )
 
     engine = ConditionEngineRunner()
     episode_runner = EpisodeRunner()
