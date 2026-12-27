@@ -5,7 +5,9 @@ The stream pipe's foreachBatch callback (``TemporalStreamBatch``) must:
 - produce the same tables as the batch chain run over the same slices
   (driver parity),
 - leave the tables unchanged when a micro-batch is replayed, including after
-  a failure between the events and the episodes merges,
+  a failure between the events and the episodes merges, and when a rule
+  changes or the clock passes an expiry between the failed attempt and the
+  retry (the gate for skipping the batch-closed reconstruction),
 - pick up a conditions rule ingested between micro-batches, while a retry of
   an earlier batch keeps the rule version its first attempt pinned,
 - run with no DI container at all after a cloudpickle round trip, as in a
@@ -118,7 +120,7 @@ SLICE_1 = [("machine-hot", T0, 95.0), ("machine-hot", T_END, 80.0), ("machine-la
 SLICE_2 = [("machine-late", T_END, 80.0)]
 
 
-def _conditions(spark, *, with_temperature_low=False):
+def _conditions(spark, *, with_temperature_low=False, temperature_high_enabled=True):
     from kindling_ext_temporal import conditions_schema
 
     valid_from = datetime(2026, 7, 14, 11, 0, 0)
@@ -131,7 +133,7 @@ def _conditions(spark, *, with_temperature_low=False):
                 "enter_when": "cast(payload['temperature'] as double) > 90",
                 "exit_when": "cast(payload['temperature'] as double) <= 90",
             },
-            True,
+            temperature_high_enabled,
             valid_from,
             None,
         ),
@@ -1320,3 +1322,155 @@ def _version(spark, graph):
 
     path = graph.provider.prepare_batch_read(graph.entity("silver.events")).table_path
     return DeltaTable.forPath(spark, path).history(1).first().version
+
+
+# --- Replay across a changed rule or clock (#397, Phase 2) -------------------
+#
+# The chain skips the batch-closed reconstruction because it computes
+# determination events against pre-revision priors and writes events first.
+# These retries cover the cases that argument depends on: a retry after a
+# failure between the two merges (pre-revision priors), and one after the
+# episodes merge landed (priors already hold the batch's revisions, so a late
+# real end's episode is terminal and its determination event must not be
+# needed again).
+
+
+def _fail_episodes_merge(batch_fn):
+    from kindling_ext_temporal.streaming import TemporalStreamBatch
+
+    def _boom(df):
+        raise RuntimeError("injected failure after the events merge")
+
+    return TemporalStreamBatch(dataclasses.replace(batch_fn.plan, episodes_merge=_boom))
+
+
+def test_retries_after_a_rule_is_disabled_reproduce_the_pinned_result(spark, temp_dir, monkeypatch):
+    clean_graph = _Graph(spark, temp_dir / "clean", monkeypatch)
+    clean_graph.ingest(_conditions(spark))
+    clean_fn = clean_graph.stream_batch_fn(temp_dir / "chk_clean")
+    clean_fn(_telemetry(spark, SLICE_1), 0)
+    clean_fn(_telemetry(spark, SLICE_2), 1)
+    clean = _snapshot(clean_graph)
+    # Batch 1 carries machine-late's late real end, closing an episode that
+    # batch 0 opened: the corrective determination event is in the clean run.
+    assert "episode.temperature_high_active.closed" in {
+        row.event_type
+        for row in clean_graph.table("silver.events").collect()
+        if row.subject_id == "machine-late"
+    }
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_telemetry(spark, SLICE_1), 0)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        _fail_episodes_merge(batch_fn)(_telemetry(spark, SLICE_2), 1)
+
+    # The rule that drives every boundary is disabled before the retry.
+    graph.ingest(_conditions(spark, temperature_high_enabled=False))
+
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    assert _snapshot(graph) == clean
+
+    # Retried again after the episodes merge landed.
+    batch_fn(_telemetry(spark, SLICE_2), 1)
+    assert _snapshot(graph) == clean
+
+    # The disable is real: the next new batch emits no boundary for it.
+    batch_fn(_telemetry(spark, [("machine-new", T0, 95.0)]), 2)
+    assert not [
+        row
+        for row in graph.table("silver.events").collect()
+        if row.subject_id == "machine-new" and row.event_type.startswith("condition.")
+    ]
+
+
+def test_tick_retries_after_the_clock_passes_another_expiry_reproduce_the_pinned_result(
+    spark, temp_dir, monkeypatch
+):
+    from datetime import timedelta
+
+    opening = [("machine-hot", T0, 95.0), ("machine-late", T0 + timedelta(seconds=200), 95.0)]
+    first_instant = T0 + timedelta(seconds=400)  # past machine-hot's horizon only
+    later_instant = T0 + timedelta(seconds=600)  # past machine-late's too
+
+    def _statuses(graph):
+        return {row.subject_id: row.status for row in graph.table("silver.episodes").collect()}
+
+    clean_graph = _Graph(spark, temp_dir / "clean", monkeypatch, config=TICKS_ON)
+    clean_graph.ingest(_conditions(spark))
+    clean_fn = clean_graph.stream_batch_fn(temp_dir / "chk_clean")
+    clean_fn(_ticked(spark, opening), 0)
+    _clock(monkeypatch, first_instant)
+    clean_fn(_ticked(spark, []), 1)
+    clean = _snapshot(clean_graph)
+    assert _statuses(clean_graph) == {"machine-hot": "expired", "machine-late": "open"}
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=TICKS_ON)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_ticked(spark, opening), 0)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        _fail_episodes_merge(batch_fn)(_ticked(spark, []), 1)
+
+    # The clock passes machine-late's expiry before the retries; they keep
+    # the instant the first attempt pinned.
+    _clock(monkeypatch, later_instant)
+    batch_fn(_ticked(spark, []), 1)
+    assert _snapshot(graph) == clean
+
+    batch_fn(_ticked(spark, []), 1)
+    assert _snapshot(graph) == clean
+
+    # The next tick evaluates at the new instant.
+    batch_fn(_ticked(spark, []), 2)
+    assert _statuses(graph) == {"machine-hot": "expired", "machine-late": "expired"}
+
+
+def test_retry_after_the_episodes_merge_does_not_need_the_late_ends_determination_again(
+    spark, temp_dir, monkeypatch
+):
+    """With the reconstruction skipped, the retry's events pass emits nothing
+    for an episode its first attempt closed with a late real end: the
+    determination event was written first and stays exactly once."""
+    from datetime import timedelta
+
+    from kindling_ext_temporal.engine import EpisodeRunner
+
+    reconstructions = []
+    original = EpisodeRunner._reconstruct_start_boundaries
+
+    def _spy(episodes_df, episode, batch_events_df=None):
+        reconstructions.append(batch_events_df)
+        return original(episodes_df, episode, batch_events_df=batch_events_df)
+
+    monkeypatch.setattr(EpisodeRunner, "_reconstruct_start_boundaries", staticmethod(_spy))
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, config=TICKS_ON)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_ticked(spark, [("machine-hot", T0, 95.0)]), 0)
+    _clock(monkeypatch, T0 + timedelta(seconds=400))
+    batch_fn(_ticked(spark, []), 1)
+    assert _hot_episode(graph).status == "expired"
+
+    late_end = _ticked(spark, [("machine-hot", T_END, 80.0)])
+    batch_fn(late_end, 2)
+    closed = _snapshot(graph)
+    assert _hot_episode(graph).status == "closed"
+
+    for _ in range(2):
+        batch_fn(late_end, 2)
+        assert _snapshot(graph) == closed
+
+    determinations = [
+        row.event_type
+        for row in graph.table("silver.events").collect()
+        if row.subject_id == "machine-hot" and row.event_type.startswith("episode.")
+    ]
+    assert sorted(determinations) == [
+        "episode.temperature_high_active.closed",
+        "episode.temperature_high_active.expired",
+    ]
+    # The chain never asked for the batch-closed reconstruction.
+    assert reconstructions and all(arg is None for arg in reconstructions)

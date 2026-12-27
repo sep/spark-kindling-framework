@@ -1,8 +1,7 @@
 # Streaming Driver for the Temporal Chain
 
-**Status:** Phase 1 implemented (data-triggered micro-batches). Phase 2:
-idle ticks and the batch/stream cursor handoff implemented; the
-reconstruction-skip optimization not started.
+**Status:** Phases 1 and 2 implemented: data-triggered micro-batches, idle
+ticks, the batch/stream cursor handoff, and the reconstruction skip.
 **Created:** 2026-12-19
 **Reviewed against:** `main` at `e5669e6` (post-0.14.3)
 **Tracking:** [issue #397](https://github.com/sep/spark-kindling-framework/issues/397),
@@ -401,6 +400,17 @@ episode against the batch's end events, which is the one per-trigger cost
 that grows with total episode history rather than with open episodes.
 Phase 1 keeps the reconstruction on, and the optimization lands only with
 the replay tests below in place.
+
+**As implemented (Phase 2).** `execute_determination_events` takes
+`reconstruct_batch_closed` (default on, which the per-declaration lowering
+keeps), and `compute_chain_events` passes `False`, so the skip applies to
+both chain drivers, batch and stream. The replay tests retry a failed
+micro-batch twice, once with pre-revision priors and once after the
+episodes merge landed, after a rule was disabled in between and after the
+clock passed a second episode's expiry in between; each ends with the
+tables of a clean run. A late real end retried after its episodes merge
+leaves its `.closed` determination event exactly once, and a spy asserts
+the chain never requests the reconstruction.
 
 `ingested_at` and `updated_at` are `current_timestamp()` and change on a
 replayed merge. That is accepted: they record the last write, not the

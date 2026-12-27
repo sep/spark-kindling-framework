@@ -31,8 +31,12 @@ composite pipes that any Kindling execution engine can run as-is:
 Determination events and episode rows both derive from the same persisted
 events slice and the same pre-revision prior state, so the
 revision-ordering compensation (``reconstruct_batch_closed``) is
-structurally unnecessary here (it remains harmless: pre-revision state has
-no batch-closed rows to reconstruct).
+structurally unnecessary here, and the chain turns it off. A re-run of a
+slice whose episodes write already landed (a failure before the cursor
+save, or a streaming micro-batch retried after its episodes merge) sees the
+revision in its priors: an episode closed by a real end in that slice is
+terminal, so the re-run emits nothing for it, and its determination event
+is already persisted because events are written first.
 
 Declaration-only apps call this AFTER all ``DataEvents``/``DataEpisodes``
 declarations; the per-declaration pipes stay registered and independently
@@ -266,6 +270,10 @@ def compute_chain_events(
                         episode,
                         evaluation_time=evaluation_time,
                         existing_episodes_df=priors[episode.episodeid],
+                        # Priors are pre-revision here (see the module
+                        # docstring), so there is no batch-closed episode
+                        # to reconstruct.
+                        reconstruct_batch_closed=False,
                     )
                     for episode in episode_defs
                 ]

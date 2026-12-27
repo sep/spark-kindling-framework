@@ -4,6 +4,18 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Changed
+
+- **Temporal: the chain skips the batch-closed reconstruction** (#397,
+  Phase 2). The chain computes determination events before it writes
+  episodes, against pre-revision priors, so it no longer reconstructs
+  episodes already closed by a real end in the batch. That removes a
+  semi-join of every real-closed episode against each batch's end events,
+  the one per-trigger cost that grew with total episode history. It applies
+  to the batch chain and the streaming driver; the per-declaration lowering
+  keeps the reconstruction. Output is unchanged, including on a retried
+  micro-batch. Temporal 0.14.4.
+
 ### Fixed
 
 - **Generated projects build pax sdists.** `kindling repo init` and
