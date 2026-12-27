@@ -4,6 +4,8 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+## [0.14.5] - 2026-12-27
+
 ### Added
 
 - **Temporal: idle ticks for the streaming driver** (#397, Phase 2). Set
@@ -46,6 +48,10 @@ All notable changes to spark-kindling are documented here.
   extensions get patch versions: SDP and Databricks 0.14.3, Cosmos DB and
   OpenTelemetry Azure 0.14.2, Temporal 0.14.3. No code changed; wheels are
   unaffected apart from their recorded generator version.
+- **Temporal requires runtime 0.14.5.** The Temporal extension's requirement
+  moves from `spark-kindling>=0.14.4,<0.15` to `>=0.14.5,<0.15`: the cursor
+  handoff registers `stream_read_options_builder` on the streaming pipe,
+  which earlier runtimes do not have.
 
 ## [0.14.4] - 2026-12-23
 
