@@ -4,6 +4,15 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **Generated projects build pax sdists.** `kindling repo init` and
+  `kindling package init` scaffolds, and projects converted by
+  `scripts/migrate_domain_project_to_uv.py`, pinned
+  `uv_build>=0.12.5,<0.13.0`, which writes GNU tar headers into sdists. They
+  now pin `uv_build>=0.14,<0.15`, like Kindling's own packages, so their
+  sdists use the pax format PyPI will require.
+
 ## [0.14.5] - 2026-12-27
 
 ### Added

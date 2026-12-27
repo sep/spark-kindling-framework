@@ -215,7 +215,7 @@ def render_uv_pyproject_toml(data: Dict[str, Any], original_text: str) -> str:
     lines += [
         "",
         "[build-system]",
-        'requires = ["uv_build>=0.12.5,<0.13.0"]',
+        'requires = ["uv_build>=0.14,<0.15"]',
         'build-backend = "uv_build"',
     ]
 
