@@ -185,6 +185,11 @@ the stream or the batch chain for these tables, never both. By default a
 stream evaluates expiry only when data arrives; set
 `kindling.temporal.streaming.tick.enabled: true` to expire stale episodes
 on idle triggers too. `kindling.temporal.evaluation_time` must be unset. Run the gold
-pipe on its own schedule; it reads the episodes table as usual. The
-extension README's "Streaming execution" section lists the remaining
-limits.
+pipe on its own schedule; it reads the episodes table as usual.
+
+To move from the batch chain to the stream, finish a batch run and start
+the stream with a new checkpoint: it picks up each source after the batch
+cursor. To move back, stop the stream and call
+`handoff_temporal_stream_to_batch()` before the next batch run. The
+extension README's "Streaming execution" section has the details and the
+remaining limits.

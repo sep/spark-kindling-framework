@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 from kindling.data_entities import *
 from kindling.data_pipes import *
@@ -104,12 +106,46 @@ class SimplePipeStreamStarter(PipeStreamStarter):
                     f"does not support streaming reads"
                 )
 
+        # A pipe may choose where each driving stream starts (a cursor
+        # handoff from a batch reader). The builder runs once, here on the
+        # driver, before any stream is opened.
+        checkpoint_location = None
+        read_options = {}
+        if getattr(pipe, "stream_read_options_builder", None) is not None:
+            checkpoint_location = self._checkpoint_location(pipe, options)
+            read_options = (
+                pipe.stream_read_options_builder(
+                    pipe=pipe,
+                    checkpoint_location=checkpoint_location,
+                    driving_entity_ids=[
+                        entity_id
+                        for entity_id in pipe.input_entity_ids
+                        if entity_id in driving_entity_ids
+                    ],
+                )
+                or {}
+            )
+            unknown = sorted(set(read_options) - driving_entity_ids)
+            if unknown:
+                raise ValueError(
+                    f"Streaming pipe '{pipeid}': stream_read_options_builder returned "
+                    f"options for non-driving entities: {', '.join(unknown)}"
+                )
+
         input_entity_frames = {}
         for entity_id in pipe.input_entity_ids:
             entity = input_entities[entity_id]
             provider = input_providers[entity_id]
             if entity_id in driving_entity_ids:
-                frame = provider.read_entity_as_stream(entity)
+                entity_options = read_options.get(entity_id)
+                if entity_options:
+                    self.logger.info(
+                        f"Streaming pipe '{pipeid}': reading '{entity_id}' with "
+                        f"options {entity_options}"
+                    )
+                    frame = provider.read_entity_as_stream(entity, options=dict(entity_options))
+                else:
+                    frame = provider.read_entity_as_stream(entity)
             else:
                 frame = provider.read_entity(entity)
             # As in the batch read: an input's provenance names its own
@@ -133,14 +169,8 @@ class SimplePipeStreamStarter(PipeStreamStarter):
                 raise kw_err
 
         # Write output as stream
-        base_chkpt_path = options.get("base_checkpoint_path") or self.cs.get(
-            "kindling.storage.checkpoint_root"
-        )
-        if not base_chkpt_path:
-            raise ValueError(
-                "Missing streaming checkpoint root. "
-                "Set kindling.storage.checkpoint_root or pass streaming_options['base_checkpoint_path']."
-            )
+        if checkpoint_location is None:
+            checkpoint_location = self._checkpoint_location(pipe, options)
         # Derived datasets are recomputed wholesale from their inputs; a
         # continuous sink has no "recompute" moment, so a derived entity
         # cannot be a streaming target. Materialize it with a batch pipe
@@ -151,7 +181,6 @@ class SimplePipeStreamStarter(PipeStreamStarter):
                 "(dataset.kind='derived') and cannot be a streaming sink"
             )
 
-        checkpoint_location = f"{base_chkpt_path}/{pipe.pipeid}"
         if getattr(pipe, "stream_sink_builder", None) is not None:
             return self._start_custom_sink(
                 pipe, transformed_stream, output_entity, checkpoint_location, options
@@ -288,6 +317,17 @@ class SimplePipeStreamStarter(PipeStreamStarter):
         # Providers may choose to start the stream internally and return a StreamingQuery.
         return stream_handle
 
+    def _checkpoint_location(self, pipe, options) -> str:
+        base_chkpt_path = options.get("base_checkpoint_path") or self.cs.get(
+            "kindling.storage.checkpoint_root"
+        )
+        if not base_chkpt_path:
+            raise ValueError(
+                "Missing streaming checkpoint root. "
+                "Set kindling.storage.checkpoint_root or pass streaming_options['base_checkpoint_path']."
+            )
+        return f"{base_chkpt_path}/{pipe.pipeid}"
+
     def _start_custom_sink(
         self, pipe, transformed_stream, output_entity, checkpoint_location, options
     ) -> object:
@@ -340,3 +380,78 @@ class SimplePipeStreamStarter(PipeStreamStarter):
         if query_name:
             writer = writer.queryName(query_name)
         return writer.start()
+
+
+@dataclass(frozen=True)
+class CheckpointOffsets:
+    """A streaming checkpoint's offset log, as far as a cursor handoff needs it.
+
+    ``planned_batch_id`` is the newest micro-batch Spark wrote offsets for,
+    and ``committed_batch_id`` the newest one it committed; both are None
+    for a query that never planned a batch. ``source_offsets`` holds the
+    committed batch's end offsets, one JSON string per source in the
+    query's source order (None for a source with no offset yet).
+    """
+
+    planned_batch_id: Optional[int]
+    committed_batch_id: Optional[int]
+    source_offsets: List[Optional[str]]
+
+    @property
+    def is_new_query(self) -> bool:
+        """No batch was ever planned: the next start is a fresh query, so
+        starting options such as Delta's ``startingVersion`` apply."""
+        return self.planned_batch_id is None
+
+    @property
+    def has_uncommitted_batch(self) -> bool:
+        """A micro-batch was planned but not committed: its sink may have
+        written part of its output, and a restart replays it."""
+        if self.planned_batch_id is None:
+            return False
+        return self.committed_batch_id is None or self.planned_batch_id > self.committed_batch_id
+
+
+def _checkpoint_log_files(spark, path: str) -> Dict[int, str]:
+    """The batch files of one checkpoint log directory, by batch id.
+
+    Read through Spark, so it works on every platform and under Spark
+    Connect. Spark skips hidden files (``.0.crc``, temp files); only names
+    that are batch ids are kept.
+    """
+    from pyspark.errors import AnalysisException
+    from pyspark.sql import functions as F
+
+    try:
+        # wholetext goes to text() itself: its default would override an
+        # option set on the reader.
+        rows = (
+            spark.read.text(path, wholetext=True)
+            .select("value", F.col("_metadata.file_name").alias("file_name"))
+            .collect()
+        )
+    except AnalysisException:
+        return {}
+    return {int(row.file_name): row.value for row in rows if str(row.file_name).isdigit()}
+
+
+def read_checkpoint_offsets(spark, checkpoint_location: str) -> CheckpointOffsets:
+    """Read the offset and commit logs of a streaming checkpoint.
+
+    Call it on the driver, with the query stopped or not yet started. The
+    offset file format is Spark's: a version line, a metadata line, then
+    one line per source (``-`` for a source with no offset).
+    """
+    offsets = _checkpoint_log_files(spark, f"{checkpoint_location}/offsets")
+    commits = _checkpoint_log_files(spark, f"{checkpoint_location}/commits")
+    planned = max(offsets) if offsets else None
+    committed = max(commits) if commits else None
+    source_offsets: List[Optional[str]] = []
+    if committed is not None and committed in offsets:
+        lines = offsets[committed].splitlines()
+        source_offsets = [None if line.strip() == "-" else line for line in lines[2:]]
+    return CheckpointOffsets(
+        planned_batch_id=planned,
+        committed_batch_id=committed,
+        source_offsets=source_offsets,
+    )

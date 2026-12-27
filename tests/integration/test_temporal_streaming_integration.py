@@ -163,6 +163,19 @@ def _conditions(spark, *, with_temperature_low=False):
     return spark.createDataFrame(rows, conditions_schema())
 
 
+class _Watermarks:
+    """An in-memory WatermarkService: the cursors a handoff reads and writes."""
+
+    def __init__(self):
+        self.cursors = {}
+
+    def get_cursor(self, source_entity_id, reader_id):
+        return self.cursors.get((source_entity_id, reader_id))
+
+    def save_cursor(self, source_entity_id, reader_id, cursor, last_execution_id):
+        self.cursors[(source_entity_id, reader_id)] = cursor
+
+
 class _Graph:
     """Registered temporal declarations plus the services they resolve."""
 
@@ -172,6 +185,7 @@ class _Graph:
         from kindling.entity_provider_current_view import CurrentViewEntityProvider
         from kindling.entity_provider_registry import EntityProviderRegistry
         from kindling.spark_config import ConfigService
+        from kindling.watermarking import WatermarkService
         from kindling_ext_temporal import (
             DataEpisodes,
             DataEvents,
@@ -201,6 +215,8 @@ class _Graph:
         config_service = MagicMock(spec=ConfigService)
         config_values = dict(config or {})
         config_service.get.side_effect = lambda key, default=None: config_values.get(key, default)
+        self.watermarks = _Watermarks()
+        monkeypatch.setattr("kindling.spark_session.get_or_create_spark_session", lambda: spark)
         self.services = {
             TemporalEntityResolver: self.resolver,
             TemporalEventRegistry: TemporalEventRegistryManager(_logger_provider()),
@@ -210,6 +226,7 @@ class _Graph:
             DataPipesRegistry: self.pipe_registry,
             EntityProviderRegistry: provider_registry,
             ConfigService: config_service,
+            WatermarkService: self.watermarks,
         }
 
         with self.di():
@@ -983,3 +1000,323 @@ def test_ticks_expire_an_episode_with_no_new_data_through_the_streaming_starter(
 
     assert status == "expired"
     assert "episode.temperature_high_active.expired" in _event_types(graph)
+
+
+# --------------------------------------------------------------------------
+# Batch <-> stream cursor handoff (Phase 2)
+# --------------------------------------------------------------------------
+
+HANDOFF_MACHINES = ["machine-a", "machine-b", "machine-c"]
+
+
+def _pairs(machines):
+    """Each machine's start and end, written to one file per machine, so a
+    slice boundary between files never separates an episode's start from
+    its end and the tables do not depend on where the stream stopped."""
+    return [row for machine in machines for row in ((machine, T0, 95.0), (machine, T_END, 80.0))]
+
+
+def _register_source(graph):
+    graph.entity_registry.register_entity(
+        "bronze.telemetry",
+        name="telemetry",
+        merge_columns=["machine_id", "reading_ts"],
+        tags={"provider_type": "delta"},
+        schema=None,
+        partition_columns=[],
+    )
+    return graph.provider.prepare_batch_read(graph.entity("bronze.telemetry")).table_path
+
+
+def _commit(spark, path, rows, rows_per_file=None):
+    """One Delta commit; with ``rows_per_file``, split into that many rows per file."""
+    from delta.tables import DeltaTable
+
+    writer = (
+        _telemetry(spark, rows)
+        .coalesce(1)
+        .sortWithinPartitions("machine_id", "reading_ts")
+        .write.format("delta")
+        # As Kindling's own writes do: batch reads after a cursor use the
+        # change data feed.
+        .option("delta.enableChangeDataFeed", "true")
+        .mode("append")
+    )
+    if rows_per_file:
+        writer = writer.option("maxRecordsPerFile", rows_per_file)
+    writer.save(path)
+    files = DeltaTable.forPath(spark, path).history(1).first().operationMetrics["numFiles"]
+    assert int(files) == (len(rows) // rows_per_file if rows_per_file else 1)
+
+
+def _starter(graph, checkpoint_root):
+    from kindling.entity_provider_registry import EntityProviderRegistry
+    from kindling.pipe_streaming import SimplePipeStreamStarter
+    from kindling_ext_temporal import collapse_temporal_stream
+
+    cs = MagicMock()
+    cs.get.side_effect = lambda key, default=None: (
+        str(checkpoint_root) if key == "kindling.storage.checkpoint_root" else default
+    )
+    with graph.di():
+        collapse_temporal_stream()
+        return SimplePipeStreamStarter(
+            cs,
+            graph.pipe_registry,
+            graph.services[EntityProviderRegistry],
+            graph.entity_registry,
+            MagicMock(),
+            _logger_provider(),
+        )
+
+
+def _drain(graph, starter):
+    """One availableNow run."""
+    with graph.di():
+        query = starter.start_pipe_stream(
+            "temporal.stream.default", options={"trigger": {"availableNow": True}}
+        )
+        query.awaitTermination()
+
+
+def _spy_stream_read_options(graph, monkeypatch):
+    """Record the options each driving stream is opened with. (Query
+    progress row counts can't show what was read: the trigger body runs
+    several actions over a micro-batch, and each counts its scan.)"""
+    seen = []
+    original = graph.provider.read_entity_as_stream
+
+    def read(entity, format=None, options=None):
+        seen.append((entity.entityid, dict(options or {})))
+        return original(entity, format, options)
+
+    monkeypatch.setattr(graph.provider, "read_entity_as_stream", read)
+    return seen
+
+
+def _one_micro_batch(graph, starter, monkeypatch):
+    """Run exactly one micro-batch of one file, then stop.
+
+    The first processing-time trigger fires at once and the next one an hour
+    later, so stopping after the first progress report is deterministic.
+    """
+    import time
+
+    original = graph.provider.read_entity_as_stream
+
+    def one_file(entity, format=None, options=None):
+        return original(entity, format, {**(options or {}), "maxFilesPerTrigger": "1"})
+
+    monkeypatch.setattr(graph.provider, "read_entity_as_stream", one_file)
+    with graph.di():
+        query = starter.start_pipe_stream(
+            "temporal.stream.default", options={"trigger": {"processingTime": "1 hour"}}
+        )
+        deadline = time.monotonic() + 180
+        while not query.recentProgress:
+            assert query.exception() is None, query.exception()
+            assert time.monotonic() < deadline, "the first micro-batch did not finish"
+            time.sleep(0.5)
+        query.stop()
+    monkeypatch.setattr(graph.provider, "read_entity_as_stream", original)
+
+
+def _run_batch_chain_from_cursors(graph, *, episodes=True):
+    """The batch chain as the executor runs it: each pipe reads from its
+    watermark cursor through the provider and saves the cursor after the
+    merge."""
+    provider, watermarks = graph.provider, graph.watermarks
+    events_reader = graph.chain_events_pipe.pipeid
+    episodes_reader = graph.chain_episodes_pipe.pipeid
+    episodes_entity = graph.entity("silver.episodes")
+    events_entity = graph.entity("silver.events")
+
+    def prior():
+        if provider.check_entity_exists(episodes_entity):
+            return provider.read_entity(episodes_entity)
+        return None
+
+    telemetry, cursor = provider.read_entity_changes(
+        graph.entity("bronze.telemetry"), watermarks.get_cursor("bronze.telemetry", events_reader)
+    )
+    if telemetry is not None:
+        conditions = graph.table("silver.conditions").filter("__is_current = true")
+        events = graph.chain_events_pipe.execute(
+            bronze_telemetry=telemetry,
+            silver_conditions_current=conditions,
+            silver_episodes=prior(),
+        )
+        provider.merge_to_entity(events, events_entity)
+        watermarks.save_cursor("bronze.telemetry", events_reader, cursor, "batch")
+    if not episodes:
+        return
+    changed, cursor = provider.read_entity_changes(
+        events_entity, watermarks.get_cursor("silver.events", episodes_reader)
+    )
+    if changed is not None:
+        folded = graph.chain_episodes_pipe.execute(silver_events=changed, silver_episodes=prior())
+        provider.merge_to_entity(folded, episodes_entity)
+        watermarks.save_cursor("silver.events", episodes_reader, cursor, "batch")
+
+
+def _tables(graph):
+    return (
+        _events_key_rows(graph.table("silver.events")),
+        _episode_key_rows(graph.table("silver.episodes")),
+    )
+
+
+def _reference(spark, temp_dir, monkeypatch, commits):
+    """The tables an uninterrupted stream ends with over the same commits."""
+    graph = _Graph(spark, temp_dir / "reference", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    starter = _starter(graph, temp_dir / "reference-checkpoints")
+    for rows, rows_per_file in commits:
+        _commit(spark, path, rows, rows_per_file)
+        _drain(graph, starter)
+    return _tables(graph)
+
+
+def _handoff(graph, checkpoint_root):
+    from kindling_ext_temporal import handoff_temporal_stream_to_batch
+
+    with graph.di():
+        return handoff_temporal_stream_to_batch(base_checkpoint_path=str(checkpoint_root))
+
+
+def test_handoff_to_batch_from_partway_through_a_split_version(spark, temp_dir, monkeypatch):
+    """The stream stops after one file of a three-file commit. The handoff
+    writes the version before it, so the batch run re-reads the whole commit
+    and ends with the uninterrupted stream's tables."""
+    commits = [(SLICE_1, None), (_pairs(HANDOFF_MACHINES), 2)]
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    checkpoints = temp_dir / "checkpoints"
+    starter = _starter(graph, checkpoints)
+
+    _commit(spark, path, *commits[0])
+    _drain(graph, starter)
+    _commit(spark, path, *commits[1])
+    _one_micro_batch(graph, starter, monkeypatch)
+
+    written = _handoff(graph, checkpoints)
+    assert written == {
+        "temporal.chain.events.default": {"bronze.telemetry": "0"},
+        "temporal.chain.episodes.default": {"silver.events": str(_version(spark, graph))},
+    }
+    processed = {row.subject_id for row in graph.table("silver.episodes").collect()}
+    assert len(processed & set(HANDOFF_MACHINES)) == 1
+
+    _run_batch_chain_from_cursors(graph)
+
+    assert _tables(graph) == _reference(spark, temp_dir, monkeypatch, commits)
+
+
+def test_handoff_to_batch_from_partway_through_the_initial_snapshot(spark, temp_dir, monkeypatch):
+    """A stream still in its initial snapshot has fully consumed no version:
+    no source cursor is written, and the batch run does a full initial load."""
+    commits = [(_pairs(HANDOFF_MACHINES), 2)]
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    checkpoints = temp_dir / "checkpoints"
+    starter = _starter(graph, checkpoints)
+
+    _commit(spark, path, *commits[0])
+    _one_micro_batch(graph, starter, monkeypatch)
+    processed = {row.subject_id for row in graph.table("silver.episodes").collect()}
+    assert len(processed) == 1
+
+    written = _handoff(graph, checkpoints)
+    assert written == {
+        "temporal.chain.episodes.default": {"silver.events": str(_version(spark, graph))},
+    }
+
+    _run_batch_chain_from_cursors(graph)
+
+    assert _tables(graph) == _reference(spark, temp_dir, monkeypatch, commits)
+
+
+def test_fresh_stream_starts_after_the_batch_cursor(spark, temp_dir, monkeypatch):
+    """Batch -> stream: a stream with a new checkpoint reads only the versions
+    after the batch chain's cursor."""
+    commits = [(SLICE_1, None), (_pairs(HANDOFF_MACHINES), 2)]
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+
+    _commit(spark, path, *commits[0])
+    _run_batch_chain_from_cursors(graph)
+    _commit(spark, path, *commits[1])
+
+    seen = _spy_stream_read_options(graph, monkeypatch)
+    _drain(graph, _starter(graph, temp_dir / "checkpoints"))
+    assert seen == [("bronze.telemetry", {"startingVersion": "1"})]
+    assert _tables(graph) == _reference(spark, temp_dir, monkeypatch, commits)
+
+
+def test_fresh_stream_rereads_only_the_cursors_version_when_nothing_is_newer(
+    spark, temp_dir, monkeypatch
+):
+    """Delta cannot start a stream at a version that does not exist yet, so
+    a cursor at the latest version re-reads that one version, which leaves
+    the tables unchanged."""
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    _commit(spark, path, SLICE_1)
+    _commit(spark, path, _pairs(HANDOFF_MACHINES), 2)
+    _run_batch_chain_from_cursors(graph)
+    before = _tables(graph)
+
+    seen = _spy_stream_read_options(graph, monkeypatch)
+    _drain(graph, _starter(graph, temp_dir / "checkpoints"))
+    assert seen == [("bronze.telemetry", {"startingVersion": "1"})]
+    assert _tables(graph) == before
+
+
+def test_fresh_stream_refuses_to_start_while_batch_episodes_lag(spark, temp_dir, monkeypatch):
+    from kindling_ext_temporal import TemporalHandoffError
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    _commit(spark, path, SLICE_1)
+    _run_batch_chain_from_cursors(graph, episodes=False)
+
+    starter = _starter(graph, temp_dir / "checkpoints")
+    with pytest.raises(TemporalHandoffError, match="Run the batch chain to completion"):
+        _drain(graph, starter)
+
+    _run_batch_chain_from_cursors(graph)
+    _drain(graph, starter)
+
+
+def test_handoff_refuses_an_uncommitted_micro_batch(spark, temp_dir, monkeypatch):
+    from kindling_ext_temporal import TemporalHandoffError
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch)
+    graph.ingest(_conditions(spark))
+    path = _register_source(graph)
+    checkpoints = temp_dir / "checkpoints"
+    assert _handoff(graph, checkpoints) == {}
+
+    _commit(spark, path, SLICE_1)
+    _drain(graph, _starter(graph, checkpoints))
+    # As if the query stopped between the sink's merges and the commit.
+    commits = checkpoints / "temporal.stream.default" / "commits"
+    last = max(int(name.name) for name in commits.iterdir() if name.name.isdigit())
+    (commits / str(last)).unlink()
+
+    with pytest.raises(TemporalHandoffError, match=f"micro-batch {last} started"):
+        _handoff(graph, checkpoints)
+    assert graph.watermarks.cursors == {}
+
+
+def _version(spark, graph):
+    from delta.tables import DeltaTable
+
+    path = graph.provider.prepare_batch_read(graph.entity("silver.events")).table_path
+    return DeltaTable.forPath(spark, path).history(1).first().version

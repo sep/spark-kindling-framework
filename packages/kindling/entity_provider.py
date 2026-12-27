@@ -18,7 +18,7 @@ Examples:
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from pyspark.sql import DataFrame
 from pyspark.sql.streaming import DataStreamWriter, StreamingQuery
@@ -224,6 +224,50 @@ class StreamableEntityProvider(ABC):
 
         Returns:
             Streaming DataFrame containing the entity data
+        """
+        pass
+
+
+class StreamCursorEntityProvider(ABC):
+    """
+    Optional interface for streamable providers that can translate between
+    their watermark cursor (see ``IncrementalReadableEntityProvider``) and a
+    stream position, so one reader of an entity can hand off between a batch
+    pipe and a streaming query without reprocessing from the start.
+
+    Both directions err toward re-reading: a handoff may re-read data the
+    other side already processed (downstream merges are idempotent by key),
+    and must never skip data it did not.
+    """
+
+    @abstractmethod
+    def stream_options_after_cursor(
+        self, entity_metadata: EntityMetadata, cursor: str
+    ) -> Optional[dict]:
+        """
+        Read options that start a new streaming query just after ``cursor``.
+
+        The options apply only to a query with no checkpoint offsets yet.
+        Return None when the stream cannot start from this cursor (for
+        example, the cursor is ahead of the source); the query then starts
+        from the provider's default position.
+        """
+        pass
+
+    @abstractmethod
+    def cursor_from_stream_offsets(
+        self, entity_metadata: EntityMetadata, offsets: List[Optional[str]]
+    ) -> Optional[str]:
+        """
+        The cursor covering everything a stopped query fully consumed.
+
+        ``offsets`` holds the source offsets of the query's last committed
+        micro-batch, one JSON string per source (see
+        ``kindling.pipe_streaming.read_checkpoint_offsets``); the provider
+        finds its entity's own. Return None when none of them is this
+        entity's, or when no cursor is safe yet (the stream stopped partway
+        through its initial snapshot); the batch reader then does a full
+        initial load.
         """
         pass
 
@@ -523,6 +567,11 @@ class VersionedReadableEntityProvider(ABC):
 def is_streamable(provider: BaseEntityProvider) -> bool:
     """Check if provider supports streaming reads."""
     return isinstance(provider, StreamableEntityProvider)
+
+
+def supports_stream_cursors(provider: BaseEntityProvider) -> bool:
+    """Check if provider can translate between cursors and stream positions."""
+    return isinstance(provider, StreamCursorEntityProvider)
 
 
 def is_writable(provider: BaseEntityProvider) -> bool:

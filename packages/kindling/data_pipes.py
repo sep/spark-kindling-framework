@@ -47,6 +47,14 @@ class PipeMetadata:
     # that are not one provider's merge or append (fan-out writes, sinks
     # needing a per-batch transaction). See SimplePipeStreamStarter.
     stream_sink_builder: Optional[Callable[..., Callable[[Any, int], None]]] = None
+    # Streaming only. When set, the streaming starter calls it before opening
+    # the driving streams and passes each returned entity's options to that
+    # entity's ``read_entity_as_stream``. It receives the pipe, the checkpoint
+    # location and the driving entity ids, and returns ``{entity_id:
+    # options}``; entities it leaves out are read with no options. For pipes
+    # that choose a stream's starting position (a cursor handoff from a
+    # batch reader). See SimplePipeStreamStarter.
+    stream_read_options_builder: Optional[Callable[..., Dict[str, Dict[str, Any]]]] = None
 
     def __post_init__(self):
         _validate_driving_entity_ids(
@@ -422,7 +430,12 @@ class DataPipesManager(DataPipesRegistry):
     # Identity and the execute callable are never config-overridable; every
     # other PipeMetadata field is, so new fields become overridable without
     # code changes here.
-    _NON_OVERRIDABLE_FIELDS = ("pipeid", "execute", "stream_sink_builder")
+    _NON_OVERRIDABLE_FIELDS = (
+        "pipeid",
+        "execute",
+        "stream_sink_builder",
+        "stream_read_options_builder",
+    )
 
     @inject
     def __init__(self, lp: PythonLoggerProvider):

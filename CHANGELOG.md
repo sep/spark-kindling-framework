@@ -18,6 +18,23 @@ All notable changes to spark-kindling are documented here.
   logs a warning when a micro-batch takes longer than the shortest
   `expires_after_seconds` among the chain's episodes. Ticks are off by
   default; turning them on or off needs a new checkpoint.
+- **Temporal: batch/stream cursor handoff** (#397, Phase 2). A
+  `temporal.stream.<chainid>` query with no checkpoint offsets starts each
+  Delta driving source just after the batch chain's cursor on it, instead of
+  reprocessing the full snapshot, and refuses to start
+  (`TemporalHandoffError`) while the batch episodes pipe has unread events.
+  After stopping a stream, `handoff_temporal_stream_to_batch(chainid)` writes
+  the batch chain's cursors from the checkpoint's last committed offsets; it
+  refuses a checkpoint with an uncommitted micro-batch. A cursor at a
+  source's latest version, or an offset partway through a version, re-reads
+  that version, which the merges absorb.
+- **Core: stream start positions from batch cursors.** Pipes can set
+  `stream_read_options_builder`, which the streaming starter calls before
+  opening the driving streams to choose each one's read options. Providers
+  can implement `StreamCursorEntityProvider` to translate between their
+  watermark cursor and a stream position; `DeltaEntityProvider` does.
+  `kindling.pipe_streaming.read_checkpoint_offsets` reads a checkpoint's
+  offset and commit logs.
 
 ### Changed
 
