@@ -8,8 +8,8 @@ relevant, what the streaming driver changes. The streaming driver is a
 `foreachBatch` driver around this same engine, not a second implementation.
 Its design is
 [temporal_streaming_driver.md](../proposals/temporal_streaming_driver.md);
-data-triggered micro-batches and opt-in idle ticks are implemented, and
-the batch/stream cursor handoff is not yet.
+data-triggered micro-batches, opt-in idle ticks and the batch/stream
+cursor handoff are implemented.
 
 ## One engine, two drivers
 

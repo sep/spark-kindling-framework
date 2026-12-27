@@ -41,8 +41,14 @@ Idle ticks (``kindling.temporal.streaming.tick.enabled``) add a
 even when no data arrives. They are meant for processing-time triggers: an
 ``availableNow`` run gets one tick row per run.
 
-Design: ``docs/proposals/temporal_streaming_driver.md``. The batch/stream
-cursor handoff is still to come.
+Cursor handoff. A stream started with no checkpoint offsets starts each
+driving source just after the batch chain's cursor on it, so switching from
+batch to stream does not reprocess from the start; it refuses to start while
+the batch episodes pipe lags the events table. After a stream stops,
+``handoff_temporal_stream_to_batch`` writes the batch chain's cursors from
+the checkpoint's last committed offsets.
+
+Design: ``docs/proposals/temporal_streaming_driver.md``.
 """
 
 import functools
@@ -50,6 +56,7 @@ import hashlib
 import logging
 import sys
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -63,6 +70,8 @@ from .chain import (
     DEFAULT_MAX_GENERATIONS,
     ChainDeclarations,
     _checkpoint,
+    chain_episodes_pipe_id,
+    chain_events_pipe_id,
     compute_chain_episodes,
     compute_chain_events,
     resolve_chain_declarations,
@@ -768,6 +777,216 @@ def _stream_sink_builder(decl: ChainDeclarations):
     return build
 
 
+# --------------------------------------------------------------------------
+# Batch <-> stream cursor handoff (driver only)
+# --------------------------------------------------------------------------
+
+
+class TemporalHandoffError(RuntimeError):
+    """A batch/stream handoff would lose work; the message says what to run."""
+
+
+def _spark():
+    from kindling.spark_session import get_or_create_spark_session
+
+    return get_or_create_spark_session()
+
+
+def _watermarks():
+    from kindling.watermarking import WatermarkService
+
+    return GlobalInjector.get(WatermarkService)
+
+
+def _driving_entity(entity_id: str) -> Any:
+    from kindling.data_entities import DataEntityRegistry
+
+    return GlobalInjector.get(DataEntityRegistry).get_entity_definition(entity_id)
+
+
+def _stream_cursor_provider(chainid: str, entity) -> Any:
+    """The entity's provider when it translates cursors and stream offsets,
+    else None (the source starts or resumes from its default position)."""
+    from kindling.entity_provider import supports_stream_cursors
+
+    provider = _provider_for(entity)
+    if supports_stream_cursors(provider):
+        return provider
+    _LOG.warning(
+        "Temporal stream '%s': the provider of '%s' cannot translate between "
+        "batch cursors and stream offsets; it is not handed off.",
+        chainid,
+        entity.entityid,
+    )
+    return None
+
+
+def _batch_episodes_lag(decl: ChainDeclarations, watermarks) -> bool:
+    """True when the batch episodes pipe has not read every events row."""
+    from kindling.entity_provider import IncrementalReadableEntityProvider
+
+    if not decl.episode_defs:
+        return False
+    events_entity = _registered_entity(decl.chainid, decl.events_entity)
+    provider = _provider_for(events_entity)
+    if not isinstance(provider, IncrementalReadableEntityProvider):
+        return False
+    cursor = watermarks.get_cursor(events_entity.entityid, chain_episodes_pipe_id(decl.chainid))
+    # Lazy: builds the unread slice without reading it.
+    pending, _ = provider.read_entity_changes(events_entity, cursor)
+    return pending is not None
+
+
+def stream_start_options(
+    decl: ChainDeclarations, checkpoint_location: str, driving_entity_ids: List[str]
+) -> Dict[str, Dict[str, Any]]:
+    """Batch -> stream: where each driving stream starts.
+
+    Only for a fresh query (no checkpoint offsets): an existing checkpoint
+    resumes from its own offsets. Each driving source with a batch chain
+    cursor starts just after it; one without starts from its full snapshot.
+    The stream folds only its own micro-batches' events into episodes, so
+    it refuses to start while the batch episodes pipe has unread events.
+    """
+    from kindling.pipe_streaming import read_checkpoint_offsets
+
+    if not read_checkpoint_offsets(_spark(), checkpoint_location).is_new_query:
+        return {}
+    watermarks = _watermarks()
+    events_reader = chain_events_pipe_id(decl.chainid)
+    options: Dict[str, Dict[str, Any]] = {}
+    handed_off = False
+    for entity_id in driving_entity_ids:
+        cursor = watermarks.get_cursor(entity_id, events_reader)
+        if cursor is None:
+            continue
+        handed_off = True
+        entity = _driving_entity(entity_id)
+        provider = _stream_cursor_provider(decl.chainid, entity)
+        if provider is None:
+            continue
+        start = provider.stream_options_after_cursor(entity, cursor)
+        if start:
+            options[entity_id] = dict(start)
+        else:
+            _LOG.warning(
+                "Temporal stream '%s': cannot start '%s' after batch cursor %s; "
+                "it starts from its full snapshot.",
+                decl.chainid,
+                entity_id,
+                cursor,
+            )
+    if handed_off and _batch_episodes_lag(decl, watermarks):
+        raise TemporalHandoffError(
+            f"Temporal stream '{decl.chainid}': the batch episodes pipe "
+            f"'{chain_episodes_pipe_id(decl.chainid)}' has not read every row of "
+            f"'{decl.events_entity.entityid}'. Run the batch chain to completion "
+            "before starting the stream; the stream folds only its own events "
+            "into episodes."
+        )
+    return options
+
+
+def _stream_read_options_builder(decl: ChainDeclarations):
+    def build(*, pipe, checkpoint_location, driving_entity_ids):
+        return stream_start_options(decl, checkpoint_location, driving_entity_ids)
+
+    return build
+
+
+def handoff_temporal_stream_to_batch(
+    chainid: str = "default", *, base_checkpoint_path: Optional[str] = None
+) -> Dict[str, Dict[str, str]]:
+    """Stream -> batch: write the batch chain's cursors from a stopped stream.
+
+    Call on the driver after the ``temporal.stream.<chainid>`` query has
+    stopped, and before the batch chain runs. Reads the checkpoint at
+    ``<base>/temporal.stream.<chainid>``, where ``<base>`` is
+    ``base_checkpoint_path`` or ``kindling.storage.checkpoint_root`` (the
+    starter's rule). Writes:
+
+    - each driving source's cursor for the batch events pipe: the last
+      version the stream fully consumed. A version the stream stopped
+      partway through is re-read; a source still in its initial snapshot
+      gets no cursor (any older cursor stays, which only re-reads);
+    - the batch episodes pipe's cursor on the events table: its current
+      version, because every committed micro-batch folded its own events.
+
+    Refuses when the checkpoint has a micro-batch that started but did not
+    commit: it may have merged events without episodes. Restart the stream
+    (an ``availableNow`` run drains it), stop it, and hand off again.
+
+    Returns ``{reader pipe id: {source entity id: cursor}}`` for every
+    cursor written; empty when the stream never ran.
+
+    To go back to streaming from the batch position later, start the stream
+    with a new checkpoint: an existing one resumes from its own offsets.
+    """
+    from kindling.pipe_streaming import read_checkpoint_offsets
+
+    base = base_checkpoint_path or _config("kindling.storage.checkpoint_root")
+    if not base:
+        raise ValueError(
+            "Missing streaming checkpoint root. Set kindling.storage.checkpoint_root "
+            "or pass base_checkpoint_path."
+        )
+    checkpoint_location = f"{base}/{chain_stream_pipe_id(chainid)}"
+    decl = resolve_chain_declarations(chainid)
+    offsets = read_checkpoint_offsets(_spark(), checkpoint_location)
+    if offsets.is_new_query:
+        _LOG.info(
+            "Temporal stream '%s': no offsets at %s; nothing to hand off.",
+            chainid,
+            checkpoint_location,
+        )
+        return {}
+    if offsets.has_uncommitted_batch:
+        raise TemporalHandoffError(
+            f"Temporal stream '{chainid}': micro-batch {offsets.planned_batch_id} "
+            f"started but did not commit (last committed: {offsets.committed_batch_id}), "
+            "so it may have merged events without episodes. Restart the stream "
+            "(an availableNow run finishes it), stop it, and hand off again."
+        )
+
+    watermarks = _watermarks()
+    execution_id = str(uuid.uuid4())
+    written: Dict[str, Dict[str, str]] = {}
+
+    events_reader = chain_events_pipe_id(chainid)
+    for entity_id in decl.driving_entity_ids:
+        entity = _driving_entity(entity_id)
+        provider = _stream_cursor_provider(chainid, entity)
+        if provider is None:
+            continue
+        cursor = provider.cursor_from_stream_offsets(entity, offsets.source_offsets)
+        if cursor is None:
+            _LOG.warning(
+                "Temporal stream '%s': no fully consumed version of '%s' in batch %s "
+                "(initial snapshot unfinished, or its offset is missing); the batch "
+                "events pipe keeps its current cursor.",
+                chainid,
+                entity_id,
+                offsets.committed_batch_id,
+            )
+            continue
+        watermarks.save_cursor(entity_id, events_reader, cursor, execution_id)
+        written.setdefault(events_reader, {})[entity_id] = cursor
+
+    if decl.episode_defs:
+        events_entity = _registered_entity(chainid, decl.events_entity)
+        # A full-table read's cursor: the events table's current version.
+        _, events_cursor = _provider_for(events_entity).read_entity_changes(events_entity, None)
+        if events_cursor is not None:
+            episodes_reader = chain_episodes_pipe_id(chainid)
+            watermarks.save_cursor(
+                events_entity.entityid, episodes_reader, events_cursor, execution_id
+            )
+            written.setdefault(episodes_reader, {})[events_entity.entityid] = events_cursor
+
+    _LOG.info("Temporal stream '%s': handed off to batch: %s", chainid, written)
+    return written
+
+
 def declare_temporal_stream(chainid: str = "default") -> str:
     """Register ``temporal.stream.<chainid>`` and return its pipe id.
 
@@ -804,6 +1023,7 @@ def declare_temporal_stream(chainid: str = "default") -> str:
         output_type=(events_entity.tags or {}).get("provider_type", "delta"),
         use_watermark=False,
         stream_sink_builder=_stream_sink_builder(decl),
+        stream_read_options_builder=_stream_read_options_builder(decl),
     )
     return pipe_id
 

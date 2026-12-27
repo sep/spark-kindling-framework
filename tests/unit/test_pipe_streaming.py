@@ -851,3 +851,95 @@ def test_stream_sink_builder_is_not_config_overridable():
     from kindling.data_pipes import DataPipesManager
 
     assert "stream_sink_builder" in DataPipesManager._NON_OVERRIDABLE_FIELDS
+
+
+# --- stream_read_options_builder: pipes that choose where a stream starts ---
+
+
+def test_stream_read_options_builder_sets_each_driving_reads_options():
+    builder = Mock(return_value={"entity.src": {"startingVersion": "7"}})
+    sink_builder = Mock(return_value=lambda batch_df, batch_id: None)
+    starter, pipe, _, _ = _sink_builder_starter(sink_builder)
+    pipe.stream_read_options_builder = builder
+
+    starter.start_pipe_stream("pipe1", options={"base_checkpoint_path": "/custom-chk"})
+
+    builder.assert_called_once_with(
+        pipe=pipe, checkpoint_location="/custom-chk/pipe1", driving_entity_ids=["entity.src"]
+    )
+    src_provider = starter.provider_registry.get_provider_for_entity(Mock(entityid="entity.src"))
+    src_provider.read_entity_as_stream.assert_called_once()
+    assert src_provider.read_entity_as_stream.call_args.kwargs == {
+        "options": {"startingVersion": "7"}
+    }
+    # The sink gets the same checkpoint the builder saw.
+    assert sink_builder.call_args.kwargs["checkpoint_location"] == "/custom-chk/pipe1"
+
+
+def test_stream_read_options_builder_leaves_unlisted_entities_on_defaults():
+    starter, pipe, _, _ = _sink_builder_starter(Mock(return_value=lambda df, i: None))
+    pipe.stream_read_options_builder = Mock(return_value={})
+
+    starter.start_pipe_stream("pipe1")
+
+    src_provider = starter.provider_registry.get_provider_for_entity(Mock(entityid="entity.src"))
+    src_provider.read_entity_as_stream.assert_called_once()
+    assert src_provider.read_entity_as_stream.call_args.kwargs == {}
+
+
+def test_stream_read_options_builder_cannot_target_a_non_driving_entity():
+    starter, pipe, _, _ = _sink_builder_starter(Mock(return_value=lambda df, i: None))
+    pipe.stream_read_options_builder = Mock(return_value={"entity.other": {"x": "1"}})
+
+    with pytest.raises(ValueError, match="non-driving entities: entity.other"):
+        starter.start_pipe_stream("pipe1")
+
+
+# --- checkpoint offsets ------------------------------------------------------
+
+
+def _offset_file(*sources):
+    return "\n".join(["v1", '{"batchWatermarkMs":0}', *sources])
+
+
+def test_read_checkpoint_offsets_returns_the_last_committed_batchs_sources():
+    from kindling import pipe_streaming
+
+    logs = {
+        "/chk/offsets": {0: _offset_file('{"a":0}', "-"), 1: _offset_file('{"a":1}', '{"b":1}')},
+        "/chk/commits": {0: "v1\n{}", 1: "v1\n{}"},
+    }
+    with patch.object(pipe_streaming, "_checkpoint_log_files", lambda spark, p: logs[p]):
+        offsets = pipe_streaming.read_checkpoint_offsets(Mock(), "/chk")
+
+    assert offsets.planned_batch_id == 1
+    assert offsets.committed_batch_id == 1
+    assert offsets.source_offsets == ['{"a":1}', '{"b":1}']
+    assert not offsets.is_new_query
+    assert not offsets.has_uncommitted_batch
+
+
+def test_read_checkpoint_offsets_flags_a_planned_but_uncommitted_batch():
+    from kindling import pipe_streaming
+
+    logs = {
+        "/chk/offsets": {0: _offset_file('{"a":0}', "-"), 1: _offset_file('{"a":1}', "-")},
+        "/chk/commits": {0: "v1\n{}"},
+    }
+    with patch.object(pipe_streaming, "_checkpoint_log_files", lambda spark, p: logs[p]):
+        offsets = pipe_streaming.read_checkpoint_offsets(Mock(), "/chk")
+
+    assert offsets.has_uncommitted_batch
+    assert offsets.committed_batch_id == 0
+    assert offsets.source_offsets == ['{"a":0}', None]
+
+
+def test_read_checkpoint_offsets_of_a_query_that_never_ran():
+    from kindling import pipe_streaming
+
+    with patch.object(pipe_streaming, "_checkpoint_log_files", lambda spark, p: {}):
+        offsets = pipe_streaming.read_checkpoint_offsets(Mock(), "/chk")
+
+    assert offsets.is_new_query
+    assert not offsets.has_uncommitted_batch
+    assert offsets.source_offsets == []

@@ -36,9 +36,11 @@ from .registry import (
     TemporalEventRegistryManager,
 )
 from .streaming import (
+    TemporalHandoffError,
     chain_stream_pipe_id,
     collapse_temporal_stream,
     declare_temporal_stream,
+    handoff_temporal_stream_to_batch,
 )
 from .translation import TemporalPipeTranslator
 from .validation import (
@@ -61,6 +63,7 @@ __all__ = [
     "conditions_entity_schema",
     "declare_temporal_chain",
     "declare_temporal_stream",
+    "handoff_temporal_stream_to_batch",
     "ConditionEngineRunner",
     "ConditionEngineMetadata",
     "ConditionRule",
@@ -75,6 +78,7 @@ __all__ = [
     "InvalidCondition",
     "SimpleTemporalEntityResolver",
     "TemporalConditionRegistry",
+    "TemporalHandoffError",
     "TemporalConditionRegistryManager",
     "TemporalConditionValidator",
     "TemporalEntityResolver",

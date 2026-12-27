@@ -75,6 +75,8 @@ UNTRACED_PROVIDER_OPS = (
     "check_entity_exists",
     "get_entity_version",
     "streaming_source_spec",
+    "stream_options_after_cursor",
+    "cursor_from_stream_offsets",
 )
 
 _WRAP_MARKER = "_kindling_op_tracing_wrapped"

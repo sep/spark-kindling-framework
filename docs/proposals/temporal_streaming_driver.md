@@ -1,7 +1,7 @@
 # Streaming Driver for the Temporal Chain
 
 **Status:** Phase 1 implemented (data-triggered micro-batches). Phase 2:
-idle ticks implemented; the batch/stream cursor handoff and the
+idle ticks and the batch/stream cursor handoff implemented; the
 reconstruction-skip optimization not started.
 **Created:** 2026-12-19
 **Reviewed against:** `main` at `e5669e6` (post-0.14.3)
@@ -530,6 +530,24 @@ Both directions read or write cursors on the driver, never in the worker.
 Delta is the only source whose offsets map cleanly to watermark versions;
 other streaming sources (Event Hub, Kafka) start from the configured
 starting position and rely on idempotent reprocessing.
+
+As implemented: the translation lives in the provider
+(`StreamCursorEntityProvider`, implemented by `DeltaEntityProvider`), and
+core gained a `stream_read_options_builder` pipe hook that the stream
+starter calls before opening the driving streams. Three findings changed
+the details above. Delta refuses a `startingVersion` that does not exist
+yet, and after a batch run the cursor is usually the latest version, so a
+cursor at the latest version starts the stream at that version and
+re-reads it; `startingVersion="latest"` and a `startingTimestamp` past
+the last commit were rejected (the first resolves at query start and can
+skip a commit landing in between; the second fails like a missing
+version). The batch → stream start refuses while the batch episodes pipe
+lags the events table, since the stream never folds events it did not
+emit. The stream → batch handoff (`handoff_temporal_stream_to_batch`)
+refuses a checkpoint whose last planned micro-batch never committed, since
+that batch may have merged events without episodes; with a committed last
+batch it sets the episodes pipe's cursor to the events table's current
+version.
 
 ### What stays out of scope
 

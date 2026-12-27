@@ -39,6 +39,7 @@ from .entity_provider import (
     IncrementalReadableEntityProvider,
     ReplaceWritableEntityProvider,
     StreamableEntityProvider,
+    StreamCursorEntityProvider,
     StreamMergeableEntityProvider,
     StreamWritableEntityProvider,
     VersionedReadableEntityProvider,
@@ -1006,6 +1007,7 @@ class DeltaEntityProvider(
     IncrementalReadableEntityProvider,
     VersionedReadableEntityProvider,
     StreamableEntityProvider,
+    StreamCursorEntityProvider,
     WritableEntityProvider,
     ReplaceWritableEntityProvider,
     StreamWritableEntityProvider,
@@ -2642,6 +2644,74 @@ class DeltaEntityProvider(
         """
         table_ref = self._get_table_reference(entity)
         return table_ref.get_spark_read_stream(self.spark, options)
+
+    def stream_options_after_cursor(self, entity, cursor: str) -> Optional[dict]:
+        """StreamCursorEntityProvider: start a new stream after a batch cursor.
+
+        A Delta cursor is the last table version a batch reader consumed, so
+        the stream starts at the next version. Delta refuses a
+        ``startingVersion`` that does not exist yet, and after a batch run
+        the cursor is usually the latest version; then the stream starts at
+        the cursor's own version and re-reads it (downstream merges absorb
+        the repeat). ``startingVersion="latest"`` would avoid the re-read,
+        but it resolves when the query starts, so a commit landing in
+        between would be skipped. A cursor ahead of the table (the table was
+        recreated) returns None: the stream reads the full snapshot.
+        """
+        cursor_version = int(cursor)
+        latest = self._current_table_version(self._get_table_reference(entity))
+        if latest is None or cursor_version > latest:
+            return None
+        start = cursor_version + 1 if cursor_version < latest else cursor_version
+        return {"startingVersion": str(start)}
+
+    def cursor_from_stream_offsets(self, entity, offsets) -> Optional[str]:
+        """StreamCursorEntityProvider: the last table version a stopped stream
+        fully consumed.
+
+        The entity's offset is the one whose ``reservoirId`` is the table's
+        id. A Delta offset (``reservoirVersion``, ``index``,
+        ``isStartingVersion``) marks where the next batch would start: at
+        the start of ``reservoirVersion`` (``index`` -1) or partway through
+        it. Either way the last fully consumed version is
+        ``reservoirVersion - 1``, and a batch reader re-reads a partly
+        consumed version from its start. While ``isStartingVersion`` is true
+        the stream is still in its initial snapshot, and no version is fully
+        consumed: None, so the batch reader does a full initial load.
+        """
+        import json
+
+        table_id = self._table_id(self._get_table_reference(entity))
+        if table_id is None:
+            return None
+        for raw in offsets:
+            if not raw:
+                continue
+            try:
+                offset = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(offset, dict) or offset.get("reservoirId") != table_id:
+                continue
+            if offset.get("isStartingVersion"):
+                return None
+            consumed = int(offset["reservoirVersion"]) - 1
+            return str(consumed) if consumed >= 0 else None
+        return None
+
+    def _table_id(self, table_ref: DeltaTableReference) -> Optional[str]:
+        """The Delta table's id (``DESCRIBE DETAIL``), or None without a table."""
+        if not self._check_table_exists(table_ref):
+            return None
+        if self._is_for_path_mode(table_ref.access_mode) and table_ref.table_path:
+            escaped = table_ref.table_path.replace("`", "``")
+            target = f"delta.`{escaped}`"
+        elif table_ref.table_name:
+            target = self._quote_table_identifier(table_ref.table_name)
+        else:
+            return None
+        row = self.spark.sql(f"DESCRIBE DETAIL {target}").select("id").first()
+        return str(row[0]) if row and row[0] is not None else None
 
     def write_to_entity(self, df: DataFrame, entity):
         """Write DataFrame to entity table with signal emissions."""

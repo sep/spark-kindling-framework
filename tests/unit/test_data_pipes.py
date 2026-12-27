@@ -50,6 +50,7 @@ class TestPipeMetadata:
             "use_watermark",
             "driving_entity_ids",
             "stream_sink_builder",
+            "stream_read_options_builder",
         }
 
         assert (

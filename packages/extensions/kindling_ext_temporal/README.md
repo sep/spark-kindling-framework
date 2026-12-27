@@ -160,9 +160,32 @@ Rules for the streaming pipe:
   is on its way (each costs an `.expired` and a corrective `.closed` event).
   The stream logs a warning when a batch takes longer than the shortest
   `expires_after_seconds` among the chain's episodes.
-- Not yet: cursor handoff between the batch chain and the stream (switching
-  drivers reprocesses from the new driver's own start position; the merges
-  make that correct but not cheap).
+- Switching drivers hands the cursors over, so neither side reprocesses
+  from the start (the batch side means the chained lowering,
+  `collapse_temporal_chain`):
+  - **Batch to stream.** A stream with no checkpoint offsets starts each
+    Delta driving source just after the batch events pipe's cursor on it. A
+    cursor at the source's latest version re-reads that one version: Delta
+    cannot start a stream at a version that does not exist yet. A source
+    with no cursor starts from its full snapshot. The query refuses to start
+    (`TemporalHandoffError`) while the batch episodes pipe has unread events,
+    because the stream folds only its own events into episodes; finish the
+    batch chain first. An existing checkpoint always resumes from its own
+    offsets, so to go back to streaming from the batch position, start with
+    a new checkpoint.
+  - **Stream to batch.** Stop the query, then call
+    `handoff_temporal_stream_to_batch(chainid)` on the driver before the
+    batch chain runs. It writes each driving source's cursor (the last
+    version the stream fully consumed; a version it stopped partway through
+    is re-read) and the batch episodes pipe's cursor on the events table. A
+    source still in its initial snapshot gets no cursor, so the batch run
+    does a full initial load. It refuses when the checkpoint has a
+    micro-batch that started but did not commit; restart the stream (an
+    `availableNow` run drains it), stop it, and hand off again. Stopping with
+    an `availableNow` run keeps the re-read small.
+  - The re-reads are absorbed by the key-based merges. Other streaming
+    sources (Event Hubs, Kafka) have no cursor mapping: they start from
+    their configured position and rely on the same idempotent merges.
 
 ## Configuration
 
@@ -235,7 +258,7 @@ do not create a different episode identity.
 - revision of episodes closed by a real end event (a later-arriving end
   earlier than the accepted one never re-pairs a closed episode);
 - late-event grace windows, watermarks, and replay/backfill semantics;
-- batch/stream cursor handoff (Phase 2 of
+- the streaming driver's reconstruction-skip optimization (Phase 2 of
   `docs/proposals/temporal_streaming_driver.md`), and a sub-second stateful
   streaming tier;
 - multi-generation orchestration beyond one condition-engine pass;
