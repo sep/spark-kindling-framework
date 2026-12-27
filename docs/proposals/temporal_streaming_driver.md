@@ -1,7 +1,8 @@
 # Streaming Driver for the Temporal Chain
 
-**Status:** Phase 1 implemented (data-triggered micro-batches). Phase 2
-(idle ticks, batch/stream cursor handoff) not started.
+**Status:** Phase 1 implemented (data-triggered micro-batches). Phase 2:
+idle ticks implemented; the batch/stream cursor handoff and the
+reconstruction-skip optimization not started.
 **Created:** 2026-12-19
 **Reviewed against:** `main` at `e5669e6` (post-0.14.3)
 **Tracking:** [issue #397](https://github.com/sep/spark-kindling-framework/issues/397),
@@ -362,7 +363,7 @@ ever touch the same file:
 |---|---|
 | `batch_id` | the micro-batch id |
 | `conditions_version` | Delta version of the conditions base table read for this batch; null for a registry-only chain |
-| `evaluation_instant` | the scalar tick instant (wall-clock `now() - tick.lateness_seconds`, computed once in the callback, never the tick row's timestamp); null on data triggers |
+| `evaluation_epoch_seconds` | the scalar tick instant (wall-clock `now() - tick.lateness_seconds`, computed once in the callback, never the tick row's timestamp), in whole seconds since the epoch so it reads back as the same instant in any time zone; null on data triggers |
 | `registry_rules_digest` | digest of the plan's registry rules, for diagnostics |
 
 The callback reads its `batch_id` row first. If the row is absent, it
@@ -480,6 +481,13 @@ trigger interval is an open question. The `availableNow` trigger exists to
 drain and stop, so it has no idle period to tick through; a bounded run
 that must also expire stale episodes ends with one batch sweep of the
 chain at an explicit evaluation time, as scheduled runs do today.
+
+As implemented: under `availableNow` the `rate-micro-batch` source
+contributes one tick row per run (verified on local Spark 3.5), so a run
+with no new data sweeps once and a run with data does not. A tick-only
+trigger that expires nothing skips both merges, so idle ticks commit no
+table versions. Turning ticks on or off changes the query's source list,
+which needs a new checkpoint.
 
 ### Coexistence with the batch driver (Phase 2)
 

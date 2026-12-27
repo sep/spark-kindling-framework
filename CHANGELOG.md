@@ -4,6 +4,21 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Temporal: idle ticks for the streaming driver** (#397, Phase 2). Set
+  `kindling.temporal.streaming.tick.enabled: true` and the
+  `temporal.stream.<chainid>` pipe also reads a `rate-micro-batch` source, so
+  a trigger fires at the trigger interval even when no data arrives. A
+  trigger with only the tick row expires open episodes past their horizon
+  at the wall clock minus `kindling.temporal.streaming.tick.lateness_seconds`
+  (default 0), pinned per micro-batch so a retry uses the same instant, and
+  writes only the episodes whose state changed; one that expires nothing
+  writes nothing. Triggers with data ignore the tick row. The stream also
+  logs a warning when a micro-batch takes longer than the shortest
+  `expires_after_seconds` among the chain's episodes. Ticks are off by
+  default; turning them on or off needs a new checkpoint.
+
 ### Changed
 
 - **Source distributions are pax tar archives.** PyPI warned that it will

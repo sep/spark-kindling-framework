@@ -1,4 +1,4 @@
-"""Streaming driver for the temporal chain (Phase 1: data triggers).
+"""Streaming driver for the temporal chain.
 
 ``collapse_temporal_stream`` lowers the registered temporal declarations
 into ONE streaming pipe, ``temporal.stream.<chainid>``, that owns both
@@ -17,29 +17,42 @@ Spark.
 
 Per micro-batch:
 
-1. Split the batch into per-source frames (several driving entities are
-   packed into one stream; see ``pack_sources``).
-2. Pin the batch: the conditions base table version is looked up in, or
-   recorded to, the batch manifest under the query's checkpoint, so every
-   attempt at a batch uses the same rule set.
+1. Split the batch into per-source frames (several driving entities, and
+   the tick source when ticks are on, are packed into one stream; see
+   ``pack_sources``).
+2. Pin the batch: the conditions base table version, and on a tick-only
+   trigger the evaluation instant, are looked up in, or recorded to, the
+   batch manifest under the query's checkpoint, so every attempt at a batch
+   uses the same rule set and the same clock.
 3. Read table rules at the pinned version and combine them with the
    registry rules captured in the plan.
 4. Read prior episode state at the episodes table's current version.
-5. Compute events against the slice's own horizon (no evaluation time:
-   the engine falls back to the slice's max ``event_ts``), merge them into
-   the events table, then compute and merge episodes from the same events
-   and priors. Events are written first, so a replayed batch is idempotent.
+5. Compute events, merge them into the events table, then compute and merge
+   episodes from the same events and priors. Events are written first, so a
+   replayed batch is idempotent. A data trigger evaluates against the
+   slice's own horizon (the engine falls back to the slice's max
+   ``event_ts``) and ignores any tick row. A tick-only trigger evaluates at
+   its pinned wall-clock instant over an empty base stratum, which expires
+   open episodes past their horizon, and writes only the episodes whose
+   state changed.
 
-Design: ``docs/proposals/temporal_streaming_driver.md``. Idle ticks and the
-batch/stream cursor handoff are Phase 2.
+Idle ticks (``kindling.temporal.streaming.tick.enabled``) add a
+``rate-micro-batch`` source, so a trigger fires at the trigger interval
+even when no data arrives. They are meant for processing-time triggers: an
+``availableNow`` run gets one tick row per run.
+
+Design: ``docs/proposals/temporal_streaming_driver.md``. The batch/stream
+cursor handoff is still to come.
 """
 
 import functools
 import hashlib
 import logging
 import sys
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from functools import reduce
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -60,7 +73,10 @@ from .translation import TemporalPipeTranslator, parse_bool_config
 
 STREAM_PIPE_PREFIX = "temporal.stream."
 SOURCE_COLUMN = "__source"
+TICK_SOURCE = "__tick"
 MANIFEST_DIR = "temporal_batches"
+TICK_ENABLED_CONFIG_KEY = "kindling.temporal.streaming.tick.enabled"
+TICK_LATENESS_CONFIG_KEY = "kindling.temporal.streaming.tick.lateness_seconds"
 
 _LOG = logging.getLogger(__name__)
 
@@ -78,17 +94,19 @@ def _packed_column(index: int, column: str) -> str:
     return f"__{index}__{column}"
 
 
-def pack_sources(driving_entity_ids: List[str], frames: Dict[str, Any]):
+def pack_sources(driving_entity_ids: List[str], frames: Dict[str, Any], tick=None):
     """Combine the driving streams into the one stream ``foreachBatch`` needs.
 
-    One driving entity is returned as is. Several are each projected to
-    ``__source = '<entity id>'`` plus their columns renamed
-    ``__<n>__<column>`` (``n`` = the entity's position in
-    ``driving_entity_ids``), then unioned with ``allowMissingColumns``.
-    Prefixing keeps same-named columns with different types apart, and no
-    JSON round trip is involved, so nested and decimal types survive.
+    One driving entity with no tick source is returned as is. Otherwise each
+    driving entity is projected to ``__source = '<entity id>'`` plus its
+    columns renamed ``__<n>__<column>`` (``n`` = the entity's position in
+    ``driving_entity_ids``), the tick stream (if any) to ``__source =
+    '__tick'`` alone, and the projections are unioned with
+    ``allowMissingColumns``. Prefixing keeps same-named columns with
+    different types apart, and no JSON round trip is involved, so nested
+    and decimal types survive.
     """
-    if len(driving_entity_ids) == 1:
+    if len(driving_entity_ids) == 1 and tick is None:
         return frames[driving_entity_ids[0]]
 
     from pyspark.sql import functions as F
@@ -103,20 +121,28 @@ def pack_sources(driving_entity_ids: List[str], frames: Dict[str, Any]):
         )
         for index, entity_id in enumerate(driving_entity_ids)
     ]
+    if tick is not None:
+        projections.append(tick.select(F.lit(TICK_SOURCE).alias(SOURCE_COLUMN)))
     return reduce(
         lambda left, right: left.unionByName(right, allowMissingColumns=True), projections
     )
 
 
-def split_sources(driving_entity_ids: Tuple[str, ...], batch_df) -> Dict[str, Any]:
+def split_sources(
+    driving_entity_ids: Tuple[str, ...], batch_df, packed: Optional[bool] = None
+) -> Dict[str, Any]:
     """Undo ``pack_sources`` for one bounded batch.
 
     Returns entity id -> frame with the source's original column names and
-    types, holding only the sources that have rows in this batch. The
-    column layout is read from the batch itself, so no schema has to travel
-    in the plan.
+    types, holding only the sources that have rows in this batch; tick rows
+    are dropped. ``packed`` says whether ``pack_sources`` packed the stream
+    (it does for several sources, or with a tick source); it defaults to
+    "several sources". The column layout is read from the batch itself, so
+    no schema has to travel in the plan.
     """
-    if len(driving_entity_ids) == 1:
+    if packed is None:
+        packed = len(driving_entity_ids) > 1
+    if not packed:
         return {} if batch_df.isEmpty() else {driving_entity_ids[0]: batch_df}
 
     from pyspark.sql import functions as F
@@ -131,6 +157,15 @@ def split_sources(driving_entity_ids: Tuple[str, ...], batch_df) -> Dict[str, An
         if not frame.isEmpty():
             frames[entity_id] = frame
     return frames
+
+
+def has_tick_row(batch_df) -> bool:
+    """Whether a packed batch carries a row from the tick source."""
+    from pyspark.sql import functions as F
+
+    if SOURCE_COLUMN not in batch_df.columns:
+        return False
+    return not batch_df.filter(F.col(SOURCE_COLUMN) == F.lit(TICK_SOURCE)).isEmpty()
 
 
 # --------------------------------------------------------------------------
@@ -249,6 +284,11 @@ class BatchManifest:
     checkpoint, and on Unity Catalog that location is often a volume, where
     Delta tables are not supported. Each batch writes its own directory once,
     so there is no concurrent writer to coordinate.
+
+    ``evaluation_epoch_seconds`` is the tick-only trigger's evaluation
+    instant in whole seconds since the epoch (null on data triggers). An
+    integer, not a timestamp, so it reads back as the same instant whatever
+    the session or Python time zone.
     """
 
     path: str
@@ -265,6 +305,7 @@ class BatchManifest:
                 StructField("batch_id", LongType(), False),
                 StructField("conditions_version", LongType(), True),
                 StructField("registry_rules_digest", StringType(), True),
+                StructField("evaluation_epoch_seconds", LongType(), True),
             ]
         )
 
@@ -277,8 +318,15 @@ class BatchManifest:
         except AnalysisException:
             return None
 
-    def record(self, spark, batch_id: int, conditions_version: Optional[int], digest: str) -> None:
-        row = (int(batch_id), conditions_version, digest)
+    def record(
+        self,
+        spark,
+        batch_id: int,
+        conditions_version: Optional[int],
+        digest: str,
+        evaluation_epoch_seconds: Optional[int] = None,
+    ) -> None:
+        row = (int(batch_id), conditions_version, digest, evaluation_epoch_seconds)
         (
             spark.createDataFrame([row], self._schema())
             .coalesce(1)
@@ -327,14 +375,37 @@ class TemporalTriggerPlan:
     episodes_read: Optional[Any]
     revise_persisted: bool
     manifest: BatchManifest
+    tick_enabled: bool = False
+    tick_lateness_seconds: int = 0
+    shortest_expiry_seconds: Optional[int] = None
+
+    @property
+    def packed(self) -> bool:
+        """Whether the stream pipe packs its sources (see ``pack_sources``)."""
+        return len(self.driving_entity_ids) > 1 or self.tick_enabled
 
     def user_callables(self) -> List[Any]:
         transforms = [metadata.transform for metadata in self.base_defs if metadata.transform]
         return transforms + _rule_callables(self.registry_rules)
 
 
-def _pin_conditions_version(plan: TemporalTriggerPlan, spark, batch_id: int) -> Optional[int]:
-    """The conditions version every attempt at ``batch_id`` uses."""
+def _wall_clock_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _tick_evaluation_epoch_seconds(plan: TemporalTriggerPlan) -> int:
+    """The tick-only trigger's evaluation instant: now minus lateness, in
+    whole seconds, so the value pinned in the manifest is exactly the one
+    the first attempt computes with."""
+    instant = _wall_clock_now() - timedelta(seconds=plan.tick_lateness_seconds)
+    return int(instant.timestamp())
+
+
+def _pin_batch(
+    plan: TemporalTriggerPlan, spark, batch_id: int, *, tick_only: bool
+) -> Tuple[Optional[int], Optional[datetime]]:
+    """The conditions version and evaluation instant every attempt at
+    ``batch_id`` uses. The instant is None on a data trigger."""
     recorded = plan.manifest.lookup(spark, batch_id)
     if recorded is not None:
         if recorded["registry_rules_digest"] != plan.registry_rules_digest:
@@ -345,26 +416,70 @@ def _pin_conditions_version(plan: TemporalTriggerPlan, spark, batch_id: int) -> 
                 plan.chainid,
                 batch_id,
             )
-        return recorded["conditions_version"]
-    version = plan.conditions.base.current_version(spark) if plan.conditions else None
-    plan.manifest.record(spark, batch_id, version, plan.registry_rules_digest)
-    return version
+        version = recorded["conditions_version"]
+        epoch_seconds = recorded["evaluation_epoch_seconds"]
+    else:
+        version = plan.conditions.base.current_version(spark) if plan.conditions else None
+        epoch_seconds = _tick_evaluation_epoch_seconds(plan) if tick_only else None
+        plan.manifest.record(spark, batch_id, version, plan.registry_rules_digest, epoch_seconds)
+    instant = (
+        datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        if epoch_seconds is not None
+        else None
+    )
+    return version, instant
+
+
+def _changed_episodes(episodes, prior):
+    """The episode rows whose state differs from the persisted prior.
+
+    On a tick-only trigger the engine re-emits every revisable episode, and
+    one that is still open comes back unchanged apart from ``updated_at``.
+    Merging those would rewrite every open episode on every tick.
+    """
+    from pyspark.sql import functions as F
+
+    compared = ("status", "end_event_id", "end_time")
+    prior_state = prior.select(
+        "episode_id", *[F.col(column).alias(f"__prior_{column}") for column in compared]
+    )
+    unchanged = reduce(
+        lambda left, right: left & right,
+        [F.col(column).eqNullSafe(F.col(f"__prior_{column}")) for column in compared],
+    )
+    return (
+        episodes.join(prior_state, on="episode_id", how="left")
+        .filter(~unchanged)
+        .drop(*[f"__prior_{column}" for column in compared])
+    )
 
 
 def run_trigger(plan: TemporalTriggerPlan, batch_df, batch_id: int) -> None:
     """Run the chain over one micro-batch and write events, then episodes."""
     from pyspark.sql import functions as F
 
+    from .entities import events_schema
     from .validation import combine_condition_rules
 
+    started = time.monotonic()
     spark = batch_df.sparkSession
-    source_frames = split_sources(plan.driving_entity_ids, batch_df)
-    if not source_frames:
+    source_frames = split_sources(plan.driving_entity_ids, batch_df, packed=plan.packed)
+    tick_only = not source_frames and plan.tick_enabled and has_tick_row(batch_df)
+    if not source_frames and not tick_only:
         return
+    if tick_only and not (
+        plan.episode_defs and plan.episodes_read is not None and plan.revise_persisted
+    ):
+        # An expiry sweep runs over persisted open episodes; without them
+        # there is nothing a tick can change.
+        return
+
+    version = evaluation_time = None
+    if plan.conditions is not None or tick_only:
+        version, evaluation_time = _pin_batch(plan, spark, batch_id, tick_only=tick_only)
 
     table_rules: List[Any] = []
     if plan.conditions is not None:
-        version = _pin_conditions_version(plan, spark, batch_id)
         conditions_df = plan.conditions.base.read(spark, version).filter(
             F.col(plan.conditions.is_current_column) == F.lit(True)
         )
@@ -391,17 +506,43 @@ def run_trigger(plan: TemporalTriggerPlan, batch_df, batch_id: int) -> None:
             episode_defs=list(plan.episode_defs),
             combined_rules=combined_rules,
             priors=priors,
-            evaluation_time=None,
+            evaluation_time=evaluation_time,
             max_generations=plan.max_generations,
+            empty_stratum=spark.createDataFrame([], events_schema()) if tick_only else None,
         )
     )
+    if tick_only and events.isEmpty():
+        # Nothing expired: no determination event means no episode changed,
+        # so skip both merges rather than commit two empty versions per tick.
+        return
     plan.events_merge(events)
 
     if plan.episode_defs:
         episodes = compute_chain_episodes(
-            events, list(plan.episode_defs), priors=priors, evaluation_time=None
+            events, list(plan.episode_defs), priors=priors, evaluation_time=evaluation_time
         )
+        if tick_only:
+            episodes = _changed_episodes(episodes, prior)
         plan.episodes_merge(episodes)
+
+    _warn_if_slower_than_expiry(plan, batch_id, time.monotonic() - started)
+
+
+def _warn_if_slower_than_expiry(plan: TemporalTriggerPlan, batch_id: int, seconds: float) -> None:
+    """A real end that is in flight waits at least one batch before the
+    driver sees it, so an expiry window shorter than a batch expires
+    episodes whose end is already on its way."""
+    if plan.shortest_expiry_seconds is not None and seconds > plan.shortest_expiry_seconds:
+        _LOG.warning(
+            "Temporal stream '%s': batch %s took %.0f s, longer than the shortest "
+            "expires_after_seconds (%s s) among the chain's episodes. In-flight real "
+            "ends can arrive after their episode expired, costing an .expired and a "
+            "corrective .closed event each; lengthen the expiry or speed up batches.",
+            plan.chainid,
+            batch_id,
+            seconds,
+            plan.shortest_expiry_seconds,
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -512,6 +653,24 @@ def _conditions_read_plan(chainid: str, conditions_current_id: str) -> Condition
     )
 
 
+def _tick_enabled() -> bool:
+    return parse_bool_config(_config(TICK_ENABLED_CONFIG_KEY, False), default=False)
+
+
+def _tick_lateness_seconds(chainid: str) -> int:
+    value = _config(TICK_LATENESS_CONFIG_KEY, 0)
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        seconds = -1
+    if seconds < 0:
+        raise ValueError(
+            f"Temporal stream '{chainid}': {TICK_LATENESS_CONFIG_KEY} must be a "
+            f"non-negative whole number of seconds, got {value!r}"
+        )
+    return seconds
+
+
 def build_trigger_plan(decl: ChainDeclarations, checkpoint_location: str) -> TemporalTriggerPlan:
     """Resolve the plan on the driver. Runs once, when the query starts."""
     chainid = decl.chainid
@@ -538,6 +697,11 @@ def build_trigger_plan(decl: ChainDeclarations, checkpoint_location: str) -> Tem
         episodes_entity = _registered_entity(chainid, decl.episodes_entity)
         episodes_merge = _prepared_merge(chainid, episodes_entity)
         episodes_read = _prepared_read(chainid, episodes_entity)
+    expiries = [
+        episode.expires_after_seconds
+        for episode in decl.episode_defs
+        if episode.expires_after_seconds is not None
+    ]
 
     return TemporalTriggerPlan(
         chainid=chainid,
@@ -563,11 +727,21 @@ def build_trigger_plan(decl: ChainDeclarations, checkpoint_location: str) -> Tem
             _config(TemporalPipeTranslator.PRIOR_STATE_CONFIG_KEY, True), default=True
         ),
         manifest=BatchManifest(f"{checkpoint_location}/{MANIFEST_DIR}"),
+        tick_enabled=_tick_enabled(),
+        tick_lateness_seconds=_tick_lateness_seconds(chainid),
+        shortest_expiry_seconds=min(expiries) if expiries else None,
     )
 
 
+def _tick_stream(spark):
+    """One row per micro-batch, so a trigger fires with no data. Its
+    timestamp is not used: it advances per batch, not per second."""
+    return spark.readStream.format("rate-micro-batch").option("rowsPerBatch", 1).load()
+
+
 def _stream_execute(decl: ChainDeclarations):
-    """The stream pipe body: pack the driving streams into one."""
+    """The stream pipe body: pack the driving streams, and the tick source
+    when ticks are on, into one."""
 
     def execute(**entity_dfs):
         frames = {}
@@ -579,7 +753,10 @@ def _stream_execute(decl: ChainDeclarations):
                     f"Temporal stream '{decl.chainid}' expected input '{key}', got: {available}"
                 )
             frames[entity_id] = entity_dfs[key]
-        return pack_sources(list(decl.driving_entity_ids), frames)
+        tick = None
+        if _tick_enabled():
+            tick = _tick_stream(frames[decl.driving_entity_ids[0]].sparkSession)
+        return pack_sources(list(decl.driving_entity_ids), frames, tick=tick)
 
     return execute
 
