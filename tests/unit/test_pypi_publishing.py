@@ -161,3 +161,16 @@ def test_every_built_package_pins_a_pax_writing_uv_build():
         pyproject = _REPO_ROOT / package_dir / "pyproject.toml"
         requires = tomllib.loads(pyproject.read_text())["build-system"]["requires"]
         assert requires == ["uv_build>=0.14,<0.15"], pyproject
+
+
+def test_generated_projects_pin_a_pax_writing_uv_build():
+    """Projects that `kindling repo init`/`package init` scaffold, or that the
+    Poetry migration script writes, should build pax sdists too."""
+    sources = [
+        "packages/kindling_cli/kindling_cli/templates/pyproject.toml.j2",
+        "scripts/migrate_domain_project_to_uv.py",
+        "tests/local-project/pyproject.toml",
+    ]
+    for source in sources:
+        pins = re.findall(r"uv_build[<>=!~][^\"']*", (_REPO_ROOT / source).read_text())
+        assert pins == ["uv_build>=0.14,<0.15"], source
