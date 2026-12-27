@@ -171,8 +171,25 @@ class EpisodeRunner:
         )
 
     def execute_determination_events(
-        self, events_df, episode, evaluation_time=None, existing_episodes_df=None
+        self,
+        events_df,
+        episode,
+        evaluation_time=None,
+        existing_episodes_df=None,
+        reconstruct_batch_closed=True,
     ):
+        """Emit determination events for episodes this batch closes.
+
+        ``reconstruct_batch_closed`` (default on) compensates for the
+        per-declaration lowering, whose episode pipe runs first and revises
+        persisted state: a late real end's episode is already closed
+        (terminal) by the time this pipe runs, so episodes whose real end is
+        in this batch are reconstructed and the corrective determination
+        event still fires. The chain computes determination events before
+        the episodes write, against pre-revision state, and turns it off:
+        there it only adds a semi-join of every real-closed episode against
+        the batch's end events.
+        """
         from pyspark.sql import functions as F
 
         paired = self._paired_boundaries(
@@ -180,11 +197,7 @@ class EpisodeRunner:
             episode,
             evaluation_time=evaluation_time,
             existing_episodes_df=existing_episodes_df,
-            # The episode pipe runs first and revises persisted state, so a
-            # late real end's episode is already closed (terminal) by the
-            # time this pipe runs; reconstruct episodes whose real end is in
-            # this batch so the corrective determination event still fires.
-            reconstruct_batch_closed=True,
+            reconstruct_batch_closed=reconstruct_batch_closed,
             # For the same reason prior state can already hold the synthetic
             # closure this batch produces; it must still emit its event. An
             # earlier horizon only recomputes "open", which emits nothing, and

@@ -258,9 +258,7 @@ do not create a different episode identity.
 - revision of episodes closed by a real end event (a later-arriving end
   earlier than the accepted one never re-pairs a closed episode);
 - late-event grace windows, watermarks, and replay/backfill semantics;
-- the streaming driver's reconstruction-skip optimization (Phase 2 of
-  `docs/proposals/temporal_streaming_driver.md`), and a sub-second stateful
-  streaming tier;
+- a sub-second stateful streaming tier;
 - multi-generation orchestration beyond one condition-engine pass;
 - interval hierarchy and temporal-relation reasoning;
 - aggregation, correlation, and inference-derived event paths;
