@@ -341,6 +341,32 @@ def test_episode_registration_uses_canonical_entities():
     assert callable(event_pipe.execute)
 
 
+@pytest.mark.parametrize("grace", [-1, 1.5, "300", True])
+def test_episode_registration_rejects_an_invalid_late_event_grace(grace):
+    from kindling.data_entities import DataEntityManager
+    from kindling.data_pipes import DataPipesManager
+    from kindling_ext_temporal import DataEpisodes, TemporalEpisodeRegistryManager
+
+    DataEpisodes.reset()
+    registry = TemporalEpisodeRegistryManager(_logger_provider())
+    with patch(
+        "kindling.injection.GlobalInjector.get",
+        side_effect=_temporal_service_get(
+            episode_registry=registry,
+            entity_registry=DataEntityManager(),
+            pipe_registry=DataPipesManager(_logger_provider()),
+        ),
+    ):
+        with pytest.raises(ValueError, match="late_event_grace_seconds"):
+            DataEpisodes.episode(
+                episodeid="episode.machine_cycle",
+                start_event="condition.machine_running.entered",
+                end_event="condition.machine_running.exited",
+                late_event_grace_seconds=grace,
+            )
+    assert registry.get_episode_definition("episode.machine_cycle") is None
+
+
 def test_episode_registration_accepts_explicit_determination_event_and_pipe_id():
     from kindling.data_entities import DataEntityManager
     from kindling.data_pipes import DataPipesManager

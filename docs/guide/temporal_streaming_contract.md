@@ -116,9 +116,13 @@ invalidation, `end_event_synthetic = false`).
   with the same `episode_id` as `closed` (or invalidated by duration
   bounds), and the entity's `merge_columns=["episode_id"]` upsert makes the
   re-emit an in-place revision.
-- Episodes ended by a **real** end event are terminal. A later-arriving end
-  earlier than the accepted one does not re-pair a closed episode
-  (documented limitation; grace-window semantics are future work).
+- Episodes ended by a **real** end event are terminal unless the episode
+  declares `late_event_grace_seconds`. With it, a later-arriving end earlier
+  than the accepted one (and not before the start) re-pairs the episode
+  under the same `episode_id` while the accepted end is within the grace
+  period of the evaluation instant; the `.closed` determination event keeps
+  its `event_id` and is revised in place. Past the grace period, or without
+  the setting, a real end is final.
 - A batch with no new events and no evaluation time emits **nothing** for
   reconstructed episodes: persisted lifecycle state never regresses.
 - Duplicate replays of a start event deduplicate against the reconstructed

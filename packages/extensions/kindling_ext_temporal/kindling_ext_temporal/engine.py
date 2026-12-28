@@ -302,11 +302,18 @@ class EpisodeRunner:
                 "__temporal_synthetic_closure": F.lit(False),
             }
         )
+        if evaluation_time is None:
+            horizon = events_df.agg(F.max("event_ts").alias("__temporal_evaluation_time"))
+        else:
+            horizon = None
         if existing_episodes_df is not None:
             persisted = EpisodeRunner._reconstruct_start_boundaries(
                 existing_episodes_df,
                 episode,
                 batch_events_df=events_df if reconstruct_batch_closed else None,
+                late_ends_df=ends,
+                horizon_df=horizon,
+                evaluation_time=evaluation_time,
             ).dropDuplicates(["event_id"])
             if not keep_synthetic_closures:
                 # A replayed start of a persisted synthetic closure (a re-run
@@ -348,7 +355,6 @@ class EpisodeRunner:
             F.col("__episode_pair_rank") == F.lit(1)
         )
         if evaluation_time is None:
-            horizon = events_df.agg(F.max("event_ts").alias("__temporal_evaluation_time"))
             paired = paired.crossJoin(horizon)
         else:
             paired = paired.withColumn(
@@ -483,7 +489,15 @@ class EpisodeRunner:
         )
 
     @staticmethod
-    def _reconstruct_start_boundaries(episodes_df, episode, batch_events_df=None):
+    def _reconstruct_start_boundaries(
+        episodes_df,
+        episode,
+        batch_events_df=None,
+        *,
+        late_ends_df=None,
+        horizon_df=None,
+        evaluation_time=None,
+    ):
         """Rebuild start-boundary event rows for persisted revisable episodes.
 
         Revisable means the episode has no real end yet: open, expired, or
@@ -499,6 +513,16 @@ class EpisodeRunner:
         late-end revision would otherwise be terminal by the time its
         corrective determination event should be emitted. Deterministic
         determination event ids keep the re-emit idempotent.
+
+        When the episode declares ``late_event_grace_seconds`` and
+        ``late_ends_df`` (this batch's end events) is given, an episode
+        already ended by a real end event is reconstructed too when the
+        batch holds an EARLIER end for its subject, at or after its start,
+        and its accepted end is within the grace period of the evaluation
+        instant (``evaluation_time``, else the batch horizon in
+        ``horizon_df``). Pairing then picks the earliest end at or after the
+        start, so the episode is re-paired to the late end under the same
+        ``episode_id``. Past the grace period a real end is final.
 
         Each row carries ``__temporal_synthetic_closure``: true for an episode
         already closed synthetically (expired, or invalidated past max
@@ -521,6 +545,13 @@ class EpisodeRunner:
                 (F.col("status") == F.lit("closed")) & ~F.col("end_event_synthetic")
             ).join(batch_end_ids, on="end_event_id", how="leftsemi")
             revisable = revisable.unionByName(closed_in_batch)
+        grace = getattr(episode, "late_event_grace_seconds", None)
+        if grace is not None and late_ends_df is not None:
+            revisable = revisable.unionByName(
+                EpisodeRunner._repairable_by_late_end(
+                    scoped, late_ends_df, grace, horizon_df, evaluation_time
+                )
+            )
         if episode.subject_type:
             revisable = revisable.filter(F.col("subject_type") == F.lit(episode.subject_type))
 
@@ -550,6 +581,54 @@ class EpisodeRunner:
             F.lit(None).cast(string_map).alias("attributes"),
             F.current_timestamp().alias("ingested_at"),
             synthetic_closure.alias("__temporal_synthetic_closure"),
+        )
+
+    @staticmethod
+    def _repairable_by_late_end(scoped, late_ends_df, grace_seconds, horizon_df, evaluation_time):
+        """Episodes ended by a real end that a late, earlier end re-pairs.
+
+        Ended by a real end means closed, or invalidated by the duration
+        bounds with ``end_event_synthetic = false``. Only those whose accepted
+        end is within ``grace_seconds`` of the evaluation instant are
+        candidates, so the scan stays proportional to recent closures rather
+        than to all episode history; ``end_time`` is a plain column predicate
+        Delta can prune files on.
+        """
+        from pyspark.sql import functions as F
+
+        real_ended = scoped.filter(
+            F.col("status").isin("closed", "invalidated")
+            & ~F.coalesce(F.col("end_event_synthetic"), F.lit(False))
+            & F.col("end_time").isNotNull()
+        )
+        if horizon_df is None:
+            instant = F.lit(evaluation_time).cast("timestamp")
+            recent = real_ended.filter(
+                F.col("end_time").cast("long") >= instant.cast("long") - F.lit(int(grace_seconds))
+            )
+        else:
+            recent = (
+                real_ended.crossJoin(horizon_df)
+                .filter(
+                    F.col("end_time").cast("long")
+                    >= F.col("__temporal_evaluation_time").cast("long") - F.lit(int(grace_seconds))
+                )
+                .drop("__temporal_evaluation_time")
+            )
+        late = late_ends_df.select(
+            F.col("subject_type").alias("__late_subject_type"),
+            F.col("subject_id").alias("__late_subject_id"),
+            F.col("event_ts").alias("__late_end_ts"),
+        )
+        return recent.join(
+            late,
+            on=[
+                F.col("subject_type") == F.col("__late_subject_type"),
+                F.col("subject_id") == F.col("__late_subject_id"),
+                F.col("__late_end_ts") >= F.col("start_time"),
+                F.col("__late_end_ts") < F.col("end_time"),
+            ],
+            how="leftsemi",
         )
 
     @staticmethod

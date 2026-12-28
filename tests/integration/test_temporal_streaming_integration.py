@@ -181,7 +181,15 @@ class _Watermarks:
 class _Graph:
     """Registered temporal declarations plus the services they resolve."""
 
-    def __init__(self, spark, stream_root, monkeypatch, config=None, with_probe=False):
+    def __init__(
+        self,
+        spark,
+        stream_root,
+        monkeypatch,
+        config=None,
+        with_probe=False,
+        late_event_grace_seconds=None,
+    ):
         from kindling.data_entities import DataEntityManager, DataEntityRegistry
         from kindling.data_pipes import DataPipesManager, DataPipesRegistry
         from kindling.entity_provider_current_view import CurrentViewEntityProvider
@@ -272,6 +280,7 @@ class _Graph:
                 end_event="condition.temperature_high.exited",
                 subject_type="machine",
                 expires_after_seconds=300,
+                late_event_grace_seconds=late_event_grace_seconds,
             )
             chain_ids = declare_temporal_chain()
             self.chain_events_pipe = self.pipe_registry.get_pipe_definition(chain_ids[0])
@@ -1440,9 +1449,9 @@ def test_retry_after_the_episodes_merge_does_not_need_the_late_ends_determinatio
     reconstructions = []
     original = EpisodeRunner._reconstruct_start_boundaries
 
-    def _spy(episodes_df, episode, batch_events_df=None):
+    def _spy(episodes_df, episode, batch_events_df=None, **kwargs):
         reconstructions.append(batch_events_df)
-        return original(episodes_df, episode, batch_events_df=batch_events_df)
+        return original(episodes_df, episode, batch_events_df=batch_events_df, **kwargs)
 
     monkeypatch.setattr(EpisodeRunner, "_reconstruct_start_boundaries", staticmethod(_spy))
 
@@ -1474,3 +1483,88 @@ def test_retry_after_the_episodes_merge_does_not_need_the_late_ends_determinatio
     ]
     # The chain never asked for the batch-closed reconstruction.
     assert reconstructions and all(arg is None for arg in reconstructions)
+
+
+# --- Late, earlier real end within the grace period (#206) -------------------
+
+T_LATE_COOL = datetime(2026, 7, 14, 12, 2, 0)
+REPAIR_SLICES = [
+    [("machine-hot", T0, 95.0), ("machine-hot", T_END, 80.0)],
+    # An earlier cooling reading arrives late: the episode ended at 12:02.
+    [("machine-hot", T_LATE_COOL, 80.0)],
+]
+
+
+def _hot_events(graph, prefix):
+    return sorted(
+        (row.event_type, row.event_id, row.event_ts)
+        for row in graph.table("silver.events").collect()
+        if row.subject_id == "machine-hot" and row.event_type.startswith(prefix)
+    )
+
+
+def test_late_earlier_end_repairs_the_episode_in_stream_and_batch_chain_alike(
+    spark, temp_dir, monkeypatch
+):
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, late_event_grace_seconds=3600)
+    graph.ingest(_conditions(spark))
+    batch_provider = _delta_provider(spark, temp_dir / "batch", monkeypatch)
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+
+    batch_fn(_telemetry(spark, REPAIR_SLICES[0]), 0)
+    _run_batch_chain(graph, batch_provider, _telemetry(spark, REPAIR_SLICES[0]))
+    first = _hot_episode(graph)
+    assert (first.status, first.end_time) == ("closed", T_END)
+    [(_, closed_id, _)] = _hot_events(graph, "episode.")
+    [(_, excursion_id, _)] = _hot_events(graph, "condition.thermal_excursion")
+
+    batch_fn(_telemetry(spark, REPAIR_SLICES[1]), 1)
+    _run_batch_chain(graph, batch_provider, _telemetry(spark, REPAIR_SLICES[1]))
+
+    repaired = _hot_episode(graph)
+    assert repaired.episode_id == first.episode_id
+    assert (repaired.status, repaired.close_reason) == ("closed", "end_event")
+    assert repaired.end_time == T_LATE_COOL
+    assert repaired.duration_ms == 120000
+    # The determination event and the higher-order boundary derived from it
+    # are revised in place: same ids, the earlier end's timestamp.
+    assert _hot_events(graph, "episode.") == [
+        ("episode.temperature_high_active.closed", closed_id, T_LATE_COOL)
+    ]
+    assert _hot_events(graph, "condition.thermal_excursion") == [
+        ("condition.thermal_excursion.entered", excursion_id, T_LATE_COOL)
+    ]
+
+    # The batch chain over the same slices ends with the same tables.
+    assert _events_key_rows(graph.table("silver.events")) == _events_key_rows(
+        graph.table("silver.events", batch_provider)
+    )
+    assert _episode_key_rows(graph.table("silver.episodes")) == _episode_key_rows(
+        graph.table("silver.episodes", batch_provider)
+    )
+
+    # A replay changes nothing.
+    clean = _snapshot(graph)
+    batch_fn(_telemetry(spark, REPAIR_SLICES[1]), 1)
+    assert _snapshot(graph) == clean
+
+
+def test_failed_repair_retried_from_pre_revision_priors_matches_a_clean_run(
+    spark, temp_dir, monkeypatch
+):
+    clean_graph = _Graph(spark, temp_dir / "clean", monkeypatch, late_event_grace_seconds=3600)
+    clean_graph.ingest(_conditions(spark))
+    clean_fn = clean_graph.stream_batch_fn(temp_dir / "chk_clean")
+    for batch_id, rows in enumerate(REPAIR_SLICES):
+        clean_fn(_telemetry(spark, rows), batch_id)
+    clean = _snapshot(clean_graph)
+
+    graph = _Graph(spark, temp_dir / "stream", monkeypatch, late_event_grace_seconds=3600)
+    graph.ingest(_conditions(spark))
+    batch_fn = graph.stream_batch_fn(temp_dir / "chk")
+    batch_fn(_telemetry(spark, REPAIR_SLICES[0]), 0)
+    with pytest.raises(RuntimeError, match="injected failure"):
+        _fail_episodes_merge(batch_fn)(_telemetry(spark, REPAIR_SLICES[1]), 1)
+
+    batch_fn(_telemetry(spark, REPAIR_SLICES[1]), 1)
+    assert _snapshot(graph) == clean

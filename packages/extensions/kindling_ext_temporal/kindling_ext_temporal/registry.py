@@ -427,6 +427,14 @@ class DataEpisodes:
         """Register an event-pair episode definition."""
         params = dict(decorator_params)
         episodeid = params.pop("episodeid")
+        grace = params.get("late_event_grace_seconds")
+        if grace is not None and (
+            isinstance(grace, bool) or not isinstance(grace, int) or grace < 0
+        ):
+            raise ValueError(
+                f"Temporal episode '{episodeid}': late_event_grace_seconds must be a "
+                f"non-negative int (seconds), got {grace!r}"
+            )
         episodes_entity = cls._resolver().get_episodes_entity()
         events_entity = cls._resolver().get_events_entity()
         entity_registry = cls._data_entity_registry()
