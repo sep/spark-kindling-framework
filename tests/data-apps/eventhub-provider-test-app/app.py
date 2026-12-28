@@ -33,6 +33,14 @@ def _emit(logger, test_id: str, test_name: str, passed: bool, details: str = "")
     print(line, flush=True)
 
 
+def _error_details(error: Exception, *secrets: str) -> str:
+    message = str(error)
+    for secret in secrets:
+        if secret:
+            message = message.replace(secret, "<redacted>")
+    return f"error={type(error).__name__}: {message[:500]}"
+
+
 def _get_logger():
     logger_provider = get_kindling_service(PythonLoggerProvider)
     return logger_provider.get_logger("eventhub-provider-test-app")
@@ -323,15 +331,24 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
-    batch_marker_count, batch_total_count = _find_marker_in_batch(provider, batch_entity, marker)
-    batch_ok = batch_marker_count > 0
-    _emit(
-        logger,
-        test_id,
-        "batch_read",
-        batch_ok,
-        f"marker_count={batch_marker_count} total_count={batch_total_count}",
-    )
+    # Each check reports its own failure, so one transport failing does not
+    # hide the result of the others.
+    try:
+        batch_marker_count, batch_total_count = _find_marker_in_batch(
+            provider, batch_entity, marker
+        )
+    except Exception as e:
+        batch_ok = False
+        _emit(logger, test_id, "batch_read", batch_ok, _error_details(e, connection_string))
+    else:
+        batch_ok = batch_marker_count > 0
+        _emit(
+            logger,
+            test_id,
+            "batch_read",
+            batch_ok,
+            f"marker_count={batch_marker_count} total_count={batch_total_count}",
+        )
 
     # The Kafka transport explicitly, whatever auto resolves to here: verifies
     # the runtime's Kafka connector, login module and port 9093 egress on
@@ -349,8 +366,7 @@ def main() -> int:
         )
     except Exception as e:
         kafka_ok = False
-        error = str(e).replace(connection_string, "<redacted>")[:500]
-        _emit(logger, test_id, "kafka_batch_read", kafka_ok, f"error={type(e).__name__}: {error}")
+        _emit(logger, test_id, "kafka_batch_read", kafka_ok, _error_details(e, connection_string))
     else:
         kafka_ok = kafka_marker_count > 0
         _emit(
@@ -366,18 +382,28 @@ def main() -> int:
     pipe_ok = False
     pipe_marker_count = 0
 
+    stream_details = ""
     if is_streamable(provider):
         query_name = f"eventhub_provider_{test_id.replace('-', '_')}"
-        stream_marker_count = _find_marker_in_stream(
-            spark=spark,
-            provider=provider,
-            entity=stream_entity,
-            marker=marker,
-            query_name=query_name,
-        )
+        try:
+            stream_marker_count = _find_marker_in_stream(
+                spark=spark,
+                provider=provider,
+                entity=stream_entity,
+                marker=marker,
+                query_name=query_name,
+            )
+        except Exception as e:
+            stream_details = _error_details(e, connection_string)
         stream_ok = stream_marker_count > 0
 
-    _emit(logger, test_id, "stream_read", stream_ok, f"marker_count={stream_marker_count}")
+    _emit(
+        logger,
+        test_id,
+        "stream_read",
+        stream_ok,
+        stream_details or f"marker_count={stream_marker_count}",
+    )
 
     try:
         pipe_ok, pipe_marker_count = _run_pipe_to_table(
@@ -391,7 +417,7 @@ def main() -> int:
         )
     except Exception as e:
         pipe_ok = False
-        _emit(logger, test_id, "pipe_to_table", pipe_ok, f"error={e}")
+        _emit(logger, test_id, "pipe_to_table", pipe_ok, _error_details(e, connection_string))
     else:
         _emit(logger, test_id, "pipe_to_table", pipe_ok, f"marker_count={pipe_marker_count}")
 
