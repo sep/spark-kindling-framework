@@ -134,12 +134,13 @@ def _env_resource() -> Optional[EventHubTestResource]:
         "namespace_name": os.getenv("EVENTHUB_TEST_NAMESPACE", "").strip(),
         "eventhub_name": os.getenv("EVENTHUB_TEST_NAME", "").strip(),
         "authorization_rule": os.getenv("EVENTHUB_TEST_AUTH_RULE", "").strip(),
-        "consumer_group": os.getenv("EVENTHUB_TEST_CONSUMER_GROUP", "").strip(),
         "connection_string": os.getenv("EVENTHUB_TEST_CONNECTION_STRING", "").strip(),
     }
 
     if all(required.values()):
-        return EventHubTestResource(**required)
+        # Like the Terraform output, an unset consumer group means $Default.
+        consumer_group = os.getenv("EVENTHUB_TEST_CONSUMER_GROUP", "").strip() or "$Default"
+        return EventHubTestResource(**required, consumer_group=consumer_group)
 
     return None
 

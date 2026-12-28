@@ -29,6 +29,27 @@ def test_env_resource_returns_resource_when_complete(monkeypatch):
     assert resource.namespace_name == "kindling-test-ns"
 
 
+@pytest.mark.parametrize("consumer_group", [None, "", "analytics"])
+def test_env_resource_defaults_consumer_group_to_default(monkeypatch, consumer_group):
+    monkeypatch.setenv("EVENTHUB_TEST_RESOURCE_GROUP", "rg-kindling-test")
+    monkeypatch.setenv("EVENTHUB_TEST_NAMESPACE", "kindling-test-ns")
+    monkeypatch.setenv("EVENTHUB_TEST_NAME", "kindling-provider-test-hub")
+    monkeypatch.setenv("EVENTHUB_TEST_AUTH_RULE", "kindling-system-tests")
+    monkeypatch.setenv(
+        "EVENTHUB_TEST_CONNECTION_STRING",
+        "Endpoint=sb://kindling-test.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=abc",
+    )
+    if consumer_group is None:
+        monkeypatch.delenv("EVENTHUB_TEST_CONSUMER_GROUP", raising=False)
+    else:
+        monkeypatch.setenv("EVENTHUB_TEST_CONSUMER_GROUP", consumer_group)
+
+    resource = eh_setup._env_resource()
+
+    assert resource is not None
+    assert resource.consumer_group == (consumer_group or "$Default")
+
+
 def test_load_eventhub_test_resource_from_iac(monkeypatch):
     payload = {
         "eventhub_test_resource_group": {"value": "rg-kindling-test"},
