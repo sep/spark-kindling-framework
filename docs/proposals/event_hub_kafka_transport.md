@@ -2,7 +2,14 @@
 
 **Status:** Partially implemented. `provider.transport` supports
 `auto`/`eventhubs`/`kafka`, and `auto` already selects Kafka on Databricks.
-The remaining decision is the cross-platform default-to-Kafka policy and its
+The Kafka correctness prerequisites (#198 PR 1) are implemented: data-loss
+failure by default, rejected `latest` batch starts, no `$Default` group ID,
+runtime-selected login module, connection strings used as supplied with
+`EntityPath` as an optional name source, and a system test that reads
+through Kafka explicitly on every platform. Schema normalization (section 4)
+keeps Kafka's own `key`/`topic`/`partition`/`offset`/`timestampType`
+columns unchanged and documents them as transport-dependent. The remaining
+decision is the cross-platform default-to-Kafka policy and its
 compatibility rollout for Fabric and Synapse.
 **Scope:** Make the Kafka Spark connector the default transport for the Event
 Hub entity provider across Synapse, Fabric, and Databricks.

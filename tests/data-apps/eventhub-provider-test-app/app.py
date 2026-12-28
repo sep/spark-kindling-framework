@@ -4,15 +4,12 @@
 Validates EventHubEntityProvider through the framework registry by executing:
 - provider resolution by provider_type
 - check_entity_exists
-- batch read with marker detection
+- batch read with marker detection (auto transport, then Kafka explicitly)
 - streaming read with marker detection
 """
 
 import sys
 import time
-
-from pyspark.sql.functions import col, current_timestamp
-from pyspark.sql.types import StringType, StructField, StructType, TimestampType
 
 from kindling.data_entities import DataEntities, DataEntityRegistry, EntityMetadata
 from kindling.data_pipes import DataPipes
@@ -24,6 +21,8 @@ from kindling.platform_provider import PlatformServiceProvider
 from kindling.spark_config import ConfigService
 from kindling.spark_log_provider import PythonLoggerProvider
 from kindling.spark_session import get_or_create_spark_session
+from pyspark.sql.functions import col, current_timestamp
+from pyspark.sql.types import StringType, StructField, StructType, TimestampType
 
 
 def _emit(logger, test_id: str, test_name: str, passed: bool, details: str = "") -> None:
@@ -49,20 +48,25 @@ def _build_eventhub_entity(
     eventhub_name: str,
     consumer_group: str,
     starting_position: str,
+    transport: str = "",
 ):
+    suffix = f"{starting_position}_{transport}" if transport else starting_position
+    tags = {
+        "provider_type": "eventhub",
+        "provider.eventhub.connectionString": connection_string,
+        "provider.eventhub.name": eventhub_name,
+        "provider.eventhub.consumerGroup": consumer_group,
+        "provider.startingPosition": starting_position,
+        "provider.maxEventsPerTrigger": "500",
+    }
+    if transport:
+        tags["provider.transport"] = transport
     return EntityMetadata(
-        entityid=f"stream.eventhub_provider_test.{starting_position}",
-        name=f"eventhub_provider_test_{starting_position}",
+        entityid=f"stream.eventhub_provider_test.{suffix}",
+        name=f"eventhub_provider_test_{suffix}",
         partition_columns=[],
         merge_columns=[],
-        tags={
-            "provider_type": "eventhub",
-            "provider.eventhub.connectionString": connection_string,
-            "provider.eventhub.name": eventhub_name,
-            "provider.eventhub.consumerGroup": consumer_group,
-            "provider.startingPosition": starting_position,
-            "provider.maxEventsPerTrigger": "500",
-        },
+        tags=tags,
         schema=None,
     )
 
@@ -329,6 +333,34 @@ def main() -> int:
         f"marker_count={batch_marker_count} total_count={batch_total_count}",
     )
 
+    # The Kafka transport explicitly, whatever auto resolves to here: verifies
+    # the runtime's Kafka connector, login module and port 9093 egress on
+    # every platform, ahead of auto selecting Kafka everywhere (#198).
+    kafka_entity = _build_eventhub_entity(
+        connection_string=connection_string,
+        eventhub_name=eventhub_name,
+        consumer_group=consumer_group,
+        starting_position="earliest",
+        transport="kafka",
+    )
+    try:
+        kafka_marker_count, kafka_total_count = _find_marker_in_batch(
+            provider, kafka_entity, marker
+        )
+    except Exception as e:
+        kafka_ok = False
+        error = str(e).replace(connection_string, "<redacted>")[:500]
+        _emit(logger, test_id, "kafka_batch_read", kafka_ok, f"error={type(e).__name__}: {error}")
+    else:
+        kafka_ok = kafka_marker_count > 0
+        _emit(
+            logger,
+            test_id,
+            "kafka_batch_read",
+            kafka_ok,
+            f"marker_count={kafka_marker_count} total_count={kafka_total_count}",
+        )
+
     stream_ok = False
     stream_marker_count = 0
     pipe_ok = False
@@ -363,7 +395,7 @@ def main() -> int:
     else:
         _emit(logger, test_id, "pipe_to_table", pipe_ok, f"marker_count={pipe_marker_count}")
 
-    passed = all([batch_ok, stream_ok, pipe_ok])
+    passed = all([batch_ok, kafka_ok, stream_ok, pipe_ok])
     final_result = "PASSED" if passed else "FAILED"
     final_line = f"TEST_ID={test_id} status=COMPLETED result={final_result}"
     logger.info(final_line)

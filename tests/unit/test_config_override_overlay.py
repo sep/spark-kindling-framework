@@ -1001,6 +1001,8 @@ class TestSecretResolutionReappliesConfigOverlay:
         from kindling.entity_provider_eventhub import EventHubEntityProvider
 
         provider = EventHubEntityProvider.__new__(EventHubEntityProvider)
+        provider.platform = "databricks"
+        provider.logger = MagicMock()
         provider_config = {
             key[len("provider.") :]: value
             for key, value in entity.tags.items()

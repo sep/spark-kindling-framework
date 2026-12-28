@@ -189,13 +189,13 @@ def test_build_kafka_config_maps_eventhub_settings(provider):
 
     assert kafka_config["kafka.bootstrap.servers"] == "example.servicebus.windows.net:9093"
     assert kafka_config["subscribe"] == "my-hub"
-    assert kafka_config["kafka.group.id"] == "$Default"
+    assert "kafka.group.id" not in kafka_config
     assert kafka_config["startingOffsets"] == "earliest"
     assert kafka_config["maxOffsetsPerTrigger"] == "500"
     assert kafka_config["kafka.request.timeout.ms"] == "45000"
     assert kafka_config["kafka.session.timeout.ms"] == "45000"
     assert 'username="$ConnectionString"' in kafka_config["kafka.sasl.jaas.config"]
-    assert "EntityPath=my-hub" in kafka_config["kafka.sasl.jaas.config"]
+    assert "EntityPath" not in kafka_config["kafka.sasl.jaas.config"]
 
 
 def test_build_kafka_config_passes_through_kafka_prefixed_options(provider):
@@ -244,6 +244,224 @@ def test_build_kafka_config_rejects_custom_json_offsets(provider):
 
     with pytest.raises(ValueError, match="supports only 'earliest' and 'latest'"):
         provider._build_kafka_config(config, streaming=True)
+
+
+def _provider_on(platform):
+    logger_provider = MagicMock()
+    logger_provider.get_logger.return_value = MagicMock()
+    config_service = MagicMock()
+    config_service.get.return_value = platform
+    with patch(
+        "kindling.entity_provider_eventhub.get_or_create_spark_session", return_value=MagicMock()
+    ):
+        return EventHubEntityProvider(logger_provider, config_service)
+
+
+def _kafka_config(**overrides):
+    config = {
+        "eventhub.connectionString": _connection_string("s3cr3t-key"),
+        "eventhub.name": "my-hub",
+    }
+    config.update(overrides)
+    return config
+
+
+class TestKafkaDataLoss:
+    def test_fails_on_data_loss_by_default(self, provider):
+        assert provider._build_kafka_config(_kafka_config(), streaming=True)["failOnDataLoss"] == (
+            "true"
+        )
+
+    def test_data_loss_tolerance_is_an_explicit_opt_out(self, provider):
+        config = _kafka_config(**{"kafka.failOnDataLoss": False})
+
+        assert provider._build_kafka_config(config, streaming=True)["failOnDataLoss"] == "false"
+
+
+class TestKafkaBatchOffsets:
+    @pytest.mark.parametrize("starting_position", [None, "latest"])
+    def test_batch_read_rejects_latest_start(self, provider, starting_position):
+        config = _kafka_config()
+        if starting_position:
+            config["startingPosition"] = starting_position
+
+        with pytest.raises(ValueError, match="batch read cannot start at 'latest'") as exc:
+            provider._build_kafka_config(config, streaming=False)
+        assert "s3cr3t-key" not in str(exc.value)
+
+    def test_batch_read_from_earliest_is_bounded_at_latest(self, provider):
+        kafka_config = provider._build_kafka_config(
+            _kafka_config(startingPosition="earliest"), streaming=False
+        )
+
+        assert kafka_config["startingOffsets"] == "earliest"
+        assert kafka_config["endingOffsets"] == "latest"
+
+    def test_batch_read_accepts_explicit_partition_offsets(self, provider):
+        offsets = '{"my-hub":{"0":42,"1":-2}}'
+        kafka_config = provider._build_kafka_config(
+            _kafka_config(**{"kafka.startingOffsets": offsets}), streaming=False
+        )
+
+        assert kafka_config["startingOffsets"] == offsets
+
+    def test_batch_read_rejects_latest_from_passthrough(self, provider):
+        config = _kafka_config(startingPosition="earliest", **{"kafka.startingOffsets": "latest"})
+
+        with pytest.raises(ValueError, match="batch read cannot start at 'latest'"):
+            provider._build_kafka_config(config, streaming=False)
+
+    def test_streaming_read_may_start_at_latest(self, provider):
+        kafka_config = provider._build_kafka_config(_kafka_config(), streaming=True)
+
+        assert kafka_config["startingOffsets"] == "latest"
+        assert "endingOffsets" not in kafka_config
+
+    def test_read_entity_rejects_latest_before_loading(self):
+        provider = _provider_on("databricks")
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string(),
+                "provider.eventhub.name": "my-hub",
+            }
+        )
+
+        with pytest.raises(ValueError, match="batch read cannot start at 'latest'"):
+            provider.read_entity(entity)
+        provider.spark.read.format.assert_not_called()
+
+
+class TestKafkaConsumerGroup:
+    @pytest.mark.parametrize("consumer_group", [None, "", "$Default", "$default"])
+    def test_default_consumer_group_is_not_mapped_to_group_id(self, provider, consumer_group):
+        config = _kafka_config()
+        if consumer_group is not None:
+            config["eventhub.consumerGroup"] = consumer_group
+
+        assert "kafka.group.id" not in provider._build_kafka_config(config, streaming=True)
+
+    def test_named_consumer_group_passes_through_with_a_warning(self, provider):
+        config = _kafka_config(**{"eventhub.consumerGroup": "analytics"})
+
+        kafka_config = provider._build_kafka_config(config, streaming=True)
+
+        assert kafka_config["kafka.group.id"] == "analytics"
+        warning = provider.logger.warning.call_args.args[0]
+        assert "analytics" in warning and "must not share" in warning
+
+    def test_group_id_prefix_passes_through(self, provider):
+        config = _kafka_config(**{"kafka.groupIdPrefix": "kindling-orders"})
+
+        kafka_config = provider._build_kafka_config(config, streaming=True)
+
+        assert kafka_config["groupIdPrefix"] == "kindling-orders"
+        assert "kafka.group.id" not in kafka_config
+
+
+class TestKafkaLoginModule:
+    @pytest.mark.parametrize(
+        "platform, login_module",
+        [
+            ("databricks", "kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule"),
+            ("synapse", "org.apache.kafka.common.security.plain.PlainLoginModule"),
+            ("fabric", "org.apache.kafka.common.security.plain.PlainLoginModule"),
+            ("standalone", "org.apache.kafka.common.security.plain.PlainLoginModule"),
+        ],
+    )
+    def test_login_module_follows_the_runtime(self, platform, login_module):
+        kafka_config = _provider_on(platform)._build_kafka_config(_kafka_config(), streaming=True)
+
+        assert kafka_config["kafka.sasl.jaas.config"].startswith(f"{login_module} required ")
+
+    def test_login_module_override_is_consumed_not_forwarded(self):
+        config = _kafka_config(**{"kafka.loginModule": "com.example.PlainLoginModule"})
+
+        kafka_config = _provider_on("databricks")._build_kafka_config(config, streaming=True)
+
+        assert kafka_config["kafka.sasl.jaas.config"].startswith(
+            "com.example.PlainLoginModule required "
+        )
+        assert "loginModule" not in kafka_config
+
+
+class TestKafkaConnectionString:
+    def test_namespace_connection_string_is_used_as_supplied(self, provider):
+        connection = _connection_string("s3cr3t-key")
+
+        kafka_config = provider._build_kafka_config(_kafka_config(), streaming=True)
+
+        assert f'password="{connection}";' in kafka_config["kafka.sasl.jaas.config"]
+
+    def test_event_hub_scoped_connection_string_keeps_its_entity_path(self, provider):
+        connection = _connection_string("s3cr3t-key") + "EntityPath=my-hub"
+
+        kafka_config = provider._build_kafka_config(
+            _kafka_config(**{"eventhub.connectionString": connection}), streaming=True
+        )
+
+        assert f'password="{connection}";' in kafka_config["kafka.sasl.jaas.config"]
+        assert kafka_config["subscribe"] == "my-hub"
+
+    def test_entity_path_names_the_topic_when_the_name_is_unset(self, provider):
+        config = {"eventhub.connectionString": _connection_string() + "EntityPath=orders"}
+
+        assert provider._build_kafka_config(config, streaming=True)["subscribe"] == "orders"
+
+    def test_name_and_entity_path_must_agree(self, provider):
+        config = _kafka_config(
+            **{"eventhub.connectionString": _connection_string("s3cr3t-key") + "EntityPath=other"}
+        )
+
+        with pytest.raises(ValueError, match="does not match") as exc:
+            provider._build_kafka_config(config, streaming=True)
+        assert "s3cr3t-key" not in str(exc.value)
+
+    def test_missing_name_and_entity_path_is_rejected(self, provider):
+        with pytest.raises(ValueError, match="eventhub.name"):
+            provider._build_kafka_config(
+                {"eventhub.connectionString": _connection_string()}, streaming=True
+            )
+
+    def test_eventhubs_transport_takes_the_name_from_entity_path(self, provider):
+        config = {"eventhub.connectionString": _connection_string() + "EntityPath=orders"}
+
+        assert provider._build_eventhub_config(config)["eventhubs.eventHubName"] == "orders"
+
+
+class TestKafkaEntityCheck:
+    def test_stream_only_entity_starting_at_latest_is_valid(self):
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string(),
+                "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "latest",
+            }
+        )
+
+        assert _provider_on("databricks").check_entity_exists(entity) is True
+
+    def test_entity_path_alone_names_a_valid_entity(self, provider):
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string() + "EntityPath=orders",
+            }
+        )
+
+        assert provider.check_entity_exists(entity) is True
+
+    def test_mismatched_name_is_invalid(self, provider):
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string() + "EntityPath=orders",
+                "provider.eventhub.name": "my-hub",
+            }
+        )
+
+        assert provider.check_entity_exists(entity) is False
 
 
 def test_read_entity_uses_eventhubs_transport_for_fabric(provider):
@@ -531,7 +749,11 @@ class TestEventHubPreprocessing:
                 "stream.eventhub.test",
                 name="eventhub_test",
                 merge_columns=[],
-                tags={"provider_type": "eventhub", "provider.eventhub.name": "my-hub"},
+                tags={
+                    "provider_type": "eventhub",
+                    "provider.eventhub.name": "my-hub",
+                    "provider.startingPosition": "earliest",
+                },
                 schema=None,
             )
 
@@ -600,6 +822,7 @@ class TestEventHubPreprocessing:
                 {
                     "eventhub.connectionString": entity.tags["provider.eventhub.connectionString"],
                     "eventhub.name": "my-hub",
+                    "startingPosition": "earliest",
                 },
                 streaming=False,
             )
@@ -757,6 +980,20 @@ class TestEventHubDeclarableStreamingSourceSpec:
         assert secret not in rendered
         assert "SharedAccessKey" not in rendered
 
+    def test_entity_path_names_the_declared_source(self, provider):
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.transport": "kafka",
+                "provider.eventhub.connectionString": _connection_string() + "EntityPath=orders",
+            }
+        )
+
+        spec = provider.streaming_source_spec(entity)
+
+        assert spec.is_valid is True
+        assert spec.source_identity == "orders@example.servicebus.windows.net"
+
     @pytest.mark.parametrize(
         "tag, tags",
         [
@@ -776,6 +1013,15 @@ class TestEventHubDeclarableStreamingSourceSpec:
                 "provider.eventhub.name",
                 {
                     "provider.eventhub.connectionString": _connection_string(),
+                    "provider.transport": "kafka",
+                },
+            ),
+            (
+                "provider.eventhub.name",
+                {
+                    "provider.eventhub.connectionString": _connection_string()
+                    + "EntityPath=other-hub",
+                    "provider.eventhub.name": "my-hub",
                     "provider.transport": "kafka",
                 },
             ),

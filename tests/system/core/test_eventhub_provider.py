@@ -220,6 +220,7 @@ class TestEventHubProvider:
                 "transport_selection",
                 "check_entity_exists",
                 "batch_read",
+                "kafka_batch_read",
                 "stream_read",
                 "pipe_to_table",
             ]

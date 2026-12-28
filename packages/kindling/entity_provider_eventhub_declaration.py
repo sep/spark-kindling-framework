@@ -15,6 +15,16 @@ TRANSPORTS = frozenset({TRANSPORT_AUTO, TRANSPORT_EVENTHUBS, TRANSPORT_KAFKA})
 
 PREPROCESS_MODE_NAMES = frozenset({"avro", "kafka"})
 
+DEFAULT_CONSUMER_GROUP = "$Default"
+
+KAFKA_LOGIN_MODULE = "org.apache.kafka.common.security.plain.PlainLoginModule"
+KAFKA_LOGIN_MODULE_SHADED = "kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule"
+
+# provider.kafka.<name> settings the provider consumes itself instead of
+# forwarding to the Kafka connector.
+KAFKA_LOGIN_MODULE_OPTION = "loginModule"
+KAFKA_PROVIDER_OPTIONS = frozenset({KAFKA_LOGIN_MODULE_OPTION})
+
 DECLARABLE_SUPPORTED_TAGS = (
     "provider.eventhub.connectionString",
     "provider.eventhub.name",
@@ -63,11 +73,59 @@ def parse_connection_string(connection_string: str) -> dict:
     return parts
 
 
-def with_entity_path(connection_string: str, eventhub_name: str) -> str:
-    """Append EntityPath when the Event Hub connection string omits it."""
-    if "EntityPath=" in connection_string:
-        return connection_string
-    return f"{connection_string.rstrip(';')};EntityPath={eventhub_name}"
+class EventHubNameMismatchError(ValueError):
+    """``provider.eventhub.name`` and the connection string's EntityPath differ."""
+
+
+def resolve_eventhub_name(provider_config: Mapping[str, Any]) -> str:
+    """Return the Event Hub name for an entity, without exposing secrets.
+
+    ``provider.eventhub.name`` names the Event Hub (the Kafka topic). An
+    Event Hub-scoped SAS connection string carries ``EntityPath`` instead,
+    which serves as the name when the tag is absent. When both are present
+    they must agree: a SAS key scoped to one Event Hub cannot read another.
+    """
+    configured = str(provider_config.get("eventhub.name", "") or "").strip()
+    connection_string = str(provider_config.get("eventhub.connectionString", "") or "")
+    entity_path = ""
+    for segment in connection_string.split(";"):
+        key, sep, value = segment.partition("=")
+        if sep and key.strip() == "EntityPath":
+            entity_path = value.strip()
+
+    if configured and entity_path and configured != entity_path:
+        raise EventHubNameMismatchError(
+            f"Event Hub name '{configured}' does not match the connection string's "
+            f"EntityPath '{entity_path}'"
+        )
+    name = configured or entity_path
+    if not name:
+        raise ValueError(
+            "Event Hub provider requires 'eventhub.name' in provider_config "
+            "or an EntityPath in the connection string"
+        )
+    return name
+
+
+def kafka_login_module(provider_config: Mapping[str, Any], platform: str) -> str:
+    """Return the SASL PLAIN login module class for the runtime.
+
+    Databricks shades the Kafka client under ``kafkashaded.``; Synapse,
+    Fabric and open-source Spark ship it unshaded. ``provider.kafka.loginModule``
+    overrides the choice for runtimes that differ.
+    """
+    override = str(provider_config.get(f"kafka.{KAFKA_LOGIN_MODULE_OPTION}", "") or "").strip()
+    if override:
+        return override
+    if platform == "databricks":
+        return KAFKA_LOGIN_MODULE_SHADED
+    return KAFKA_LOGIN_MODULE
+
+
+def is_default_consumer_group(consumer_group: Any) -> bool:
+    """Whether a consumer group is unset or the Event Hubs ``$Default`` group."""
+    value = str(consumer_group or "").strip()
+    return not value or value.lower() == DEFAULT_CONSUMER_GROUP.lower()
 
 
 def build_streaming_source_spec(
@@ -82,8 +140,8 @@ def build_streaming_source_spec(
     connection_parts, connection_issues = _connection_parts_and_issues(config)
     issues.extend(connection_issues)
 
-    eventhub_name = str(config.get("eventhub.name", "") or "").strip()
-    issues.extend(_eventhub_name_issues(eventhub_name))
+    eventhub_name, name_issues = _eventhub_name_and_issues(config)
+    issues.extend(name_issues)
     issues.extend(_starting_position_issues(config))
     preprocess_mode, preprocess_issues = _preprocess_mode_and_issues(config)
     issues.extend(preprocess_issues)
@@ -156,16 +214,28 @@ def _connection_parts_and_issues(
         ]
 
 
-def _eventhub_name_issues(eventhub_name: str) -> list[SourceValidationIssue]:
-    if eventhub_name:
-        return []
-    return [
-        _issue(
-            "provider.eventhub.name",
-            "is required for Kafka declarative reads",
-            "set the Event Hub name explicitly",
-        )
-    ]
+def _eventhub_name_and_issues(
+    config: Mapping[str, Any],
+) -> tuple[str, list[SourceValidationIssue]]:
+    try:
+        return resolve_eventhub_name(config), []
+    except EventHubNameMismatchError:
+        return "", [
+            _issue(
+                "provider.eventhub.name",
+                "must match the connection string's EntityPath",
+                "use the Event Hub the SAS policy is scoped to, or a namespace-level "
+                "connection string",
+            )
+        ]
+    except ValueError:
+        return "", [
+            _issue(
+                "provider.eventhub.name",
+                "is required for Kafka declarative reads",
+                "set the Event Hub name explicitly",
+            )
+        ]
 
 
 def _starting_position_issues(config: Mapping[str, Any]) -> list[SourceValidationIssue]:
