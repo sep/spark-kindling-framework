@@ -4,6 +4,8 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+## [0.14.6] - 2026-12-28
+
 ### Added
 
 - **Temporal: late, earlier real ends re-pair closed episodes** (#206).
@@ -38,6 +40,7 @@ All notable changes to spark-kindling are documented here.
   `uv_build>=0.12.5,<0.13.0`, which writes GNU tar headers into sdists. They
   now pin `uv_build>=0.14,<0.15`, like Kindling's own packages, so their
   sdists use the pax format PyPI will require.
+  CLI 0.14.6.
 
 ## [0.14.5] - 2026-12-27
 
