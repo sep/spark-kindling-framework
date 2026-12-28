@@ -4,6 +4,20 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Temporal: late, earlier real ends re-pair closed episodes** (#206).
+  `DataEpisodes.episode(late_event_grace_seconds=...)` now takes effect: a
+  batch with an end event earlier than an episode's accepted real end, and
+  not before its start, re-pairs the episode under the same `episode_id`
+  while the accepted end is within the grace period of the evaluation
+  instant (the evaluation time, else the batch's max `event_ts`). The
+  `.closed` determination event keeps its `event_id` and is revised in
+  place, and higher-order boundaries derived from it follow. Only episodes
+  closed within the grace period are rescanned. Without the setting, a real
+  end stays final, as before. The decorator rejects a negative or non-int
+  value.
+
 ### Changed
 
 - **Temporal: the chain skips the batch-closed reconstruction** (#397,

@@ -84,6 +84,7 @@ DataEpisodes.episode(
     subject_type="machine",
     expires_after_seconds=8 * 3600,   # synthetic expiration for stale opens
     min_duration_seconds=60,          # blips invalidate, not close
+    late_event_grace_seconds=900,     # an earlier end up to 15 min late re-pairs
 )
 ```
 
@@ -93,8 +94,9 @@ invalidated, upserted by deterministic `episode_id`) and
 `temporal.episode_event.episode.temperature_high_active` (emits
 `episode.temperature_high_active.closed` / `.expired` / `.invalidated`
 determination events back into `silver.events`, `correlation_id =
-episode_id`). Late real ends revise persisted episodes in place — see the
-execution contract.
+episode_id`). Late real ends revise persisted episodes in place, and with
+`late_event_grace_seconds` an earlier end that arrives late re-pairs an
+already-closed episode — see the execution contract.
 
 ## 4. Optional: conditions over determination events
 

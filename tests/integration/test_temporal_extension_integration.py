@@ -1693,3 +1693,150 @@ def test_expression_parser_rejects_only_syntax_errors(spark, expression, valid):
     else:
         with pytest.raises(Exception, match="PARSE_SYNTAX_ERROR|Syntax error"):
             parser.parse(expression)
+
+
+# --- Late, earlier real end re-pairs within the grace period (#206) ---------
+
+
+def _cooling_events_df(spark, cooled_at, source_event_id):
+    from kindling_ext_temporal import events_schema
+
+    return spark.createDataFrame(
+        [
+            (
+                source_event_id,
+                "telemetry.observed",
+                0,
+                "base",
+                "machine",
+                "machine-1",
+                cooled_at,
+                "sensor",
+                None,
+                {"temperature": "80"},
+                None,
+                cooled_at,
+            ),
+        ],
+        events_schema(),
+    )
+
+
+def _grace_episode(late_event_grace_seconds):
+    from kindling_ext_temporal import EpisodeMetadata
+
+    return EpisodeMetadata(
+        episodeid="episode.temperature_high_active",
+        output_entity_id="silver.episodes",
+        events_entity_id="silver.events",
+        start_event="condition.temperature_high.entered",
+        end_event="condition.temperature_high.exited",
+        condition_id="condition.temperature_high",
+        determination_event="episode.temperature_high_active.closed",
+        subject_type="machine",
+        late_event_grace_seconds=late_event_grace_seconds,
+    )
+
+
+def _persisted_closed(spark, episode):
+    """The episode closed by its 12:10 real end, with its determination event."""
+    from kindling_ext_temporal import ConditionEngineRunner, EpisodeRunner
+
+    boundaries = ConditionEngineRunner().execute(_events_df(spark), _conditions_df(spark))
+    runner = EpisodeRunner()
+    persisted = runner.execute(boundaries, episode).localCheckpoint(eager=True)
+    [determination] = runner.execute_determination_events(boundaries, episode).collect()
+    [row] = persisted.collect()
+    assert (row.status, row.end_time) == ("closed", datetime(2026, 7, 14, 12, 10, 0))
+    return persisted, row, determination
+
+
+@pytest.mark.requires_spark
+def test_late_earlier_real_end_repairs_a_closed_episode_within_the_grace_period(spark):
+    from kindling_ext_temporal import ConditionEngineRunner, EpisodeRunner
+
+    episode = _grace_episode(3600)
+    persisted, closed, determination = _persisted_closed(spark, episode)
+    late_at = datetime(2026, 7, 14, 12, 4, 0)
+    late = ConditionEngineRunner().execute(
+        _cooling_events_df(spark, late_at, "source-cool-late"), _conditions_df(spark)
+    )
+    runner = EpisodeRunner()
+
+    [revised] = runner.execute(late, episode, existing_episodes_df=persisted).collect()
+    assert revised.episode_id == closed.episode_id
+    assert revised.start_event_id == closed.start_event_id
+    assert revised.end_event_id != closed.end_event_id
+    assert (revised.status, revised.close_reason) == ("closed", "end_event")
+    assert revised.end_event_synthetic is False
+    assert revised.end_time == late_at
+    assert revised.duration_ms == 240000
+
+    # The chain computes determination events against the pre-revision
+    # priors without the batch-closed reconstruction: the re-pair still
+    # revises the .closed event in place (same event_id, earlier event_ts).
+    [event] = runner.execute_determination_events(
+        late, episode, existing_episodes_df=persisted, reconstruct_batch_closed=False
+    ).collect()
+    assert event.event_id == determination.event_id
+    assert event.event_ts == late_at
+    assert event.payload["end_event_id"] == revised.end_event_id
+    assert event.payload["duration_ms"] == "240000"
+
+    # Replaying the late end against the revised state changes nothing.
+    revised_state = runner.execute(late, episode, existing_episodes_df=persisted).localCheckpoint(
+        eager=True
+    )
+    assert runner.execute(late, episode, existing_episodes_df=revised_state).count() == 0
+
+    # The per-declaration lowering revises episodes first, then computes
+    # determination events against the revised state with the batch-closed
+    # reconstruction on: the same revised event comes out.
+    [per_declaration_event] = runner.execute_determination_events(
+        late, episode, existing_episodes_df=revised_state
+    ).collect()
+    assert per_declaration_event.event_id == determination.event_id
+    assert per_declaration_event.event_ts == late_at
+
+
+@pytest.mark.requires_spark
+@pytest.mark.parametrize(
+    "grace, late_at, evaluation_time, why",
+    [
+        (None, datetime(2026, 7, 14, 12, 4, 0), None, "no grace declared: a real end is final"),
+        (
+            60,
+            datetime(2026, 7, 14, 12, 4, 0),
+            datetime(2026, 7, 14, 12, 30, 0),
+            "the accepted end is older than the grace period",
+        ),
+        (3600, datetime(2026, 7, 14, 12, 20, 0), None, "the late end is after the accepted one"),
+        (3600, datetime(2026, 7, 14, 11, 50, 0), None, "the late end is before the start"),
+    ],
+)
+def test_late_real_end_leaves_a_closed_episode_alone(spark, grace, late_at, evaluation_time, why):
+    from kindling_ext_temporal import ConditionEngineRunner, EpisodeRunner
+
+    episode = _grace_episode(grace)
+    persisted, _, _ = _persisted_closed(spark, episode)
+    late = ConditionEngineRunner().execute(
+        _cooling_events_df(spark, late_at, "source-cool-late"), _conditions_df(spark)
+    )
+    runner = EpisodeRunner()
+
+    assert (
+        runner.execute(
+            late, episode, evaluation_time=evaluation_time, existing_episodes_df=persisted
+        ).count()
+        == 0
+    ), why
+    assert (
+        runner.execute_determination_events(
+            late,
+            episode,
+            evaluation_time=evaluation_time,
+            existing_episodes_df=persisted,
+            reconstruct_batch_closed=False,
+        ).count()
+        == 0
+    ), why

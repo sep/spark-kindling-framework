@@ -57,6 +57,12 @@ project's Kindling release.
   re-emit into an in-place revision; a batch with no new events and no
   evaluation time emits nothing for reconstructed episodes so persisted state
   never regresses;
+- opt-in re-pairing of episodes already closed by a real end
+  (`late_event_grace_seconds` on `DataEpisodes.episode`): a late end
+  earlier than the accepted one, at or after the start, re-pairs the
+  episode under the same `episode_id` while the accepted end is within the
+  grace period of the evaluation instant, and its determination event is
+  revised in place;
 - validated conditions ingestion: `ingest_conditions` validates rule rows per
   row (Spark SQL expression parsing, event-type graph cycle rejection,
   duplicate `condition_id`s within a batch), quarantines rejects (returned,
@@ -213,10 +219,29 @@ Rules for the streaming pipe:
 
 ## Revision semantics
 
-Episodes ended by a real end event are terminal: revision reconsiders only
-persisted episodes whose end is synthetic (expired, invalidated past max
-duration) or absent (open). A late-arriving end event that is earlier than an
-already-accepted real end does not reopen or re-pair a closed episode. Prior
+Episodes ended by a real end event are terminal by default: revision
+reconsiders only persisted episodes whose end is synthetic (expired,
+invalidated past max duration) or absent (open). A late-arriving end event
+that is earlier than an already-accepted real end does not reopen or re-pair
+a closed episode.
+
+Declare `late_event_grace_seconds` on an episode to re-pair them instead.
+A batch whose end event for a subject falls at or after an episode's start
+and before its accepted real end re-pairs the episode to the earliest such
+end, keeping its `episode_id`, while the accepted end is within the grace
+period of the evaluation instant (the per-execution or configured
+evaluation time, else the batch's max `event_ts`). Past the grace period a
+real end is final, so only recently closed episodes are rescanned. The
+episode's `.closed` determination event keeps its `event_id`, so the merge
+revises its `event_ts` and payload in place, and boundaries that
+higher-order conditions derived from it follow. A re-pair can also change
+the duration-bound verdict (a closed episode can become `invalidated` for
+`min_duration_seconds`, or the reverse); the determination event of the
+earlier verdict then stays as history beside the new one. The Databricks SDP lowering
+recomputes episodes from every event, so there an earlier end re-pairs at
+any lateness, with or without the setting.
+
+Prior
 determination events (for example an expiration event later superseded by a
 real close) remain in `silver.events` as history; the corrective event is
 emitted alongside them with its own deterministic `event_id`.
@@ -255,8 +280,8 @@ do not create a different episode identity.
 
 ## Not yet implemented
 
-- revision of episodes closed by a real end event (a later-arriving end
-  earlier than the accepted one never re-pairs a closed episode);
+- re-pairing a closed episode past its `late_event_grace_seconds` (or at
+  all, when the episode declares none);
 - late-event grace windows, watermarks, and replay/backfill semantics;
 - a sub-second stateful streaming tier;
 - multi-generation orchestration beyond one condition-engine pass;
