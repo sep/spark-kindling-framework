@@ -6,9 +6,31 @@ All notable changes to spark-kindling are documented here.
 
 ### Changed
 
+- **Event Hub: `auto` selects the Kafka transport on every platform**
+  (#198, PR 2). On Synapse and Fabric, an Event Hub entity without
+  `provider.transport` used the legacy Azure Event Hubs Spark connector; it
+  now reads through the Event Hub's Kafka endpoint, as on Databricks. The
+  Event Hub system test passed Kafka batch, streaming and pipe reads on
+  Databricks, Fabric Runtime 2.0 and Synapse. For entities that move:
+  - The namespace must be Standard tier or above, and the cluster needs
+    outbound access to port 9093.
+  - The raw columns change: Kafka's `key`, `topic`, `partition` (int),
+    `offset` (long) and `timestampType` (int); `sequenceNumber`,
+    `publisher`, `partitionKey`, `properties` and `systemProperties` are
+    null. `provider.preprocess` output is the same for both transports.
+  - A batch read (`read_entity`) at the default `startingPosition: latest`
+    now fails (see the Kafka defaults below); set `earliest`.
+  - A streaming query's checkpoint records Event Hubs connector offsets,
+    which the Kafka source cannot resume from: start the query with a new
+    checkpoint location, choosing `startingPosition` for where it resumes.
+  - `provider.receiverTimeout` no longer applies.
+  - A Lakeflow declaration with `auto` no longer needs
+    `kindling.platform.name: databricks` to pass validation.
+
+  Set `provider.transport: eventhubs` to keep the legacy connector for now.
 - **Event Hub Kafka transport: safer defaults** (#198, PR 1). These apply
-  wherever the Kafka transport runs: on Databricks (where `auto` selects
-  it) and with `provider.transport: kafka` elsewhere.
+  wherever the Kafka transport runs, which is now every entity that does not
+  set `provider.transport: eventhubs`.
   - Reads fail on data loss. `failOnDataLoss` was forced to `false`, which
     silently skipped offsets past the Event Hub's retention; it now
     defaults to `true`. Set `provider.kafka.failOnDataLoss: false` to keep
@@ -33,6 +55,14 @@ All notable changes to spark-kindling are documented here.
     Hub, and the two must match when both are set.
   - `check_entity_exists` validates the streaming configuration, so a
     stream-only entity starting at `latest` is valid.
+
+### Deprecated
+
+- **Event Hub `provider.transport: eventhubs`.** The legacy Azure Event Hubs
+  Spark connector still reads when selected explicitly, but reading or
+  checking the entity logs a warning naming the Event Hub and
+  `provider.transport: kafka` as the replacement. Synapse and Fabric deprecate the connector and Databricks
+  runtimes do not include it; Lakeflow declarations already reject it.
 
 ## [0.14.6] - 2026-12-28
 

@@ -39,8 +39,12 @@ DECLARABLE_SUPPORTED_TAGS = (
 )
 
 
-def resolve_transport(provider_config: Mapping[str, Any], platform: str) -> str:
-    """Resolve the Event Hub transport without touching Spark or secrets."""
+def resolve_transport(provider_config: Mapping[str, Any]) -> str:
+    """Resolve the Event Hub transport without touching Spark or secrets.
+
+    ``auto`` resolves to Kafka on every platform. ``eventhubs`` selects the
+    legacy Azure Event Hubs connector only when set explicitly.
+    """
     configured_transport = (
         str(provider_config.get("transport", TRANSPORT_AUTO) or TRANSPORT_AUTO).strip().lower()
     )
@@ -51,10 +55,7 @@ def resolve_transport(provider_config: Mapping[str, Any], platform: str) -> str:
     if configured_transport != TRANSPORT_AUTO:
         return configured_transport
 
-    if platform == "databricks":
-        return TRANSPORT_KAFKA
-
-    return TRANSPORT_EVENTHUBS
+    return TRANSPORT_KAFKA
 
 
 def parse_connection_string(connection_string: str) -> dict:
@@ -131,12 +132,10 @@ def is_default_consumer_group(consumer_group: Any) -> bool:
 def build_streaming_source_spec(
     entity_metadata,
     config: Mapping[str, Any],
-    *,
-    platform: str,
 ) -> StreamingSourceSpec:
     """Build an inert, secret-safe Lakeflow declaration spec."""
     tags = entity_metadata.tags or {}
-    transport, issues = _transport_and_issues(config, platform)
+    transport, issues = _transport_and_issues(config)
     connection_parts, connection_issues = _connection_parts_and_issues(config)
     issues.extend(connection_issues)
 
@@ -163,10 +162,10 @@ def _issue(tag: str, constraint: str, remediation: str = "") -> SourceValidation
 
 
 def _transport_and_issues(
-    config: Mapping[str, Any], platform: str
+    config: Mapping[str, Any],
 ) -> tuple[str, list[SourceValidationIssue]]:
     try:
-        transport = resolve_transport(config, platform)
+        transport = resolve_transport(config)
     except ValueError:
         return "", [
             _issue(
@@ -181,8 +180,7 @@ def _transport_and_issues(
             _issue(
                 "provider.transport",
                 "the eventhubs transport cannot run in Lakeflow",
-                "set provider.transport to kafka or configure "
-                "kindling.platform.name as databricks so auto resolves to kafka",
+                "remove provider.transport or set it to kafka",
             )
         ]
 
