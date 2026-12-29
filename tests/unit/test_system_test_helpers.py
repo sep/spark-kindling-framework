@@ -6,6 +6,8 @@ from tests.system.test_helpers import (
     StdoutStreamValidator,
     apply_env_config_overrides,
     assert_no_fatal_system_test_log_lines,
+    cancel_run_if_active,
+    create_platform_client,
     find_fatal_system_test_log_lines,
     get_system_test_completion_timeout,
     get_system_test_poll_interval,
@@ -309,3 +311,88 @@ def test_stdout_validator_failure_message_carries_the_apps_details():
     )
     assert results["stream_read"]["message"] == "Test stream_read failed"
     assert results["pipe_to_table"]["passed"] is True
+
+
+class _FakeJobClient:
+    """A platform API stand-in that records job calls."""
+
+    def __init__(self, statuses=None):
+        self.statuses = dict(statuses or {})
+        self.calls = []
+        self._next_run = 0
+
+    def create_job(self, job_name, job_config):
+        return {"job_id": job_name}
+
+    def run_job(self, job_id, parameters=None):
+        self._next_run += 1
+        run_id = f"{job_id}-run{self._next_run}"
+        self.calls.append(("run_job", job_id))
+        return run_id
+
+    def get_job_status(self, run_id):
+        return {"status": self.statuses.get(run_id, "Running")}
+
+    def cancel_job(self, run_id):
+        self.calls.append(("cancel_job", run_id))
+        self.statuses[run_id] = "Cancelled"
+        return True
+
+    def delete_job(self, job_id):
+        self.calls.append(("delete_job", job_id))
+        return True
+
+
+def _patched_platform_client(monkeypatch, fake, platform_name="synapse"):
+    import kindling_sdk.platform_api as platform_api
+
+    monkeypatch.setattr(
+        platform_api, "create_platform_api_from_env", lambda platform: (fake, platform_name)
+    )
+    client, _ = create_platform_client(platform_name)
+    return client
+
+
+def test_delete_job_cancels_a_run_still_going(monkeypatch):
+    fake = _FakeJobClient()
+    client = _patched_platform_client(monkeypatch, fake)
+
+    run_id = client.run_job(job_id="job-a", parameters={"test_run": "true"})
+    client.delete_job("job-a")
+
+    assert fake.calls == [("run_job", "job-a"), ("cancel_job", run_id), ("delete_job", "job-a")]
+
+
+def test_delete_job_leaves_a_finished_run_alone(monkeypatch):
+    fake = _FakeJobClient()
+    client = _patched_platform_client(monkeypatch, fake, platform_name="databricks")
+
+    run_id = client.run_job("job-a")
+    fake.statuses[run_id] = "TERMINATED"
+    client.delete_job(job_id="job-a")
+
+    assert ("cancel_job", run_id) not in fake.calls
+    assert fake.calls[-1] == ("delete_job", "job-a")
+
+
+def test_delete_job_cancels_only_its_own_jobs_runs(monkeypatch):
+    fake = _FakeJobClient()
+    client = _patched_platform_client(monkeypatch, fake, platform_name="fabric")
+
+    run_a = client.run_job(job_id="job-a")
+    run_b = client.run_job(job_id="job-b")
+    client.delete_job(job_id="job-a")
+
+    assert ("cancel_job", run_a) in fake.calls
+    assert ("cancel_job", run_b) not in fake.calls
+
+
+def test_cancel_run_if_active_survives_a_failing_cancel():
+    class _CancelFails(_FakeJobClient):
+        def cancel_job(self, run_id):
+            raise RuntimeError("boom")
+
+    fake = _CancelFails()
+    cancel_run_if_active(fake, "run-1", "synapse")
+
+    assert fake.calls == []
