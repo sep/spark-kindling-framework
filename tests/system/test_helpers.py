@@ -871,6 +871,20 @@ class StdoutStreamValidator:
         sys.stdout.flush()
 
 
+_TERMINAL_JOB_STATUSES = {
+    "TERMINATED",
+    "COMPLETED",
+    "SUCCESS",
+    "SUCCEEDED",
+    "FAILED",
+    "ERROR",
+    "INTERNAL_ERROR",
+    "SKIPPED",
+    "CANCELLED",
+    "CANCELED",
+}
+
+
 def wait_for_job_not_pending(
     api_client: Any,
     run_id: str,
@@ -886,24 +900,11 @@ def wait_for_job_not_pending(
     NOTSTARTED as an immediate failure, this waits up to max_wait seconds for the
     job to transition to a real terminal state.
     """
-    _TERMINAL = {
-        "TERMINATED",
-        "COMPLETED",
-        "SUCCESS",
-        "SUCCEEDED",
-        "FAILED",
-        "ERROR",
-        "INTERNAL_ERROR",
-        "SKIPPED",
-        "CANCELLED",
-        "CANCELED",
-    }
-
     start = time.time()
     while True:
         result = api_client.get_job_status(run_id=run_id)
         status = str(result.get("status", "UNKNOWN")).upper()
-        if status in _TERMINAL:
+        if status in _TERMINAL_JOB_STATUSES:
             return status
         elapsed = int(time.time() - start)
         if elapsed >= max_wait:
@@ -943,6 +944,28 @@ def wait_for_job_terminal_teardown(
         wait_for_job_not_pending(api_client, run_id, max_wait=max_wait, poll_interval=poll_interval)
     except Exception:
         pass
+
+
+def cancel_run_if_active(api_client: Any, run_id: str, platform_name: str) -> None:
+    """Cancel a run that is still going when its test tears down.
+
+    Deleting a Synapse job definition does not stop a batch started from it,
+    so a run the test stopped waiting for kept running; one ran for 13 hours.
+    Runs already in a terminal state are left alone.
+    """
+    try:
+        status = str(api_client.get_job_status(run_id=run_id).get("status", "UNKNOWN")).upper()
+    except Exception:
+        status = "UNKNOWN"
+    if status in _TERMINAL_JOB_STATUSES:
+        return
+    try:
+        api_client.cancel_job(run_id=run_id)
+    except Exception as exc:
+        _emit_system_test_message(f"⚠️  Failed to cancel run {run_id} at teardown: {exc}")
+        return
+    _emit_system_test_message(f"🛑 Cancelled run {run_id}, still {status} at teardown")
+    wait_for_job_terminal_teardown(api_client, run_id, platform_name)
 
 
 def create_stdout_validator(api_client: Any) -> StdoutStreamValidator:
@@ -999,6 +1022,28 @@ def create_platform_client(platform: str):
             return original_create_job(*args, **kwargs)
 
         client.create_job = create_job_with_env_overrides
+
+        # Tests clean up with delete_job(job_id); cancel the runs started from
+        # that job first, so none outlives its test.
+        started_runs: Dict[str, List[str]] = {}
+        original_run_job = client.run_job
+        original_delete_job = client.delete_job
+
+        def run_job_tracking_runs(*args, **kwargs):
+            run_id = original_run_job(*args, **kwargs)
+            job_id = kwargs.get("job_id", args[0] if args else None)
+            if job_id is not None and run_id is not None:
+                started_runs.setdefault(str(job_id), []).append(run_id)
+            return run_id
+
+        def delete_job_after_cancelling_runs(*args, **kwargs):
+            job_id = kwargs.get("job_id", args[0] if args else None)
+            for run_id in started_runs.pop(str(job_id), []):
+                cancel_run_if_active(client, run_id, platform_name)
+            return original_delete_job(*args, **kwargs)
+
+        client.run_job = run_job_tracking_runs
+        client.delete_job = delete_job_after_cancelling_runs
         return client, platform_name
     except ValueError as e:
         pytest.skip(str(e))
