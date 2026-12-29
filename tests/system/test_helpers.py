@@ -786,10 +786,17 @@ class StdoutStreamValidator:
                     "message": None,
                 }
             elif failed_marker in content or summary_failed_marker in content:
+                message = f"Test {test_name} failed"
+                if failed_marker in content:
+                    # Carry the app's details (text after the marker) so a
+                    # CI failure says why without fetching platform logs.
+                    details = content.split(failed_marker, 1)[1].split("\n", 1)[0].strip()
+                    if details:
+                        message = f"{message}: {details[:500]}"
                 results[test_name] = {
                     "passed": False,
                     "status": "FAILED",
-                    "message": f"Test {test_name} failed",
+                    "message": message,
                 }
             else:
                 results[test_name] = {

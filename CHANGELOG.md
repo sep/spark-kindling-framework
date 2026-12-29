@@ -4,6 +4,36 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Changed
+
+- **Event Hub Kafka transport: safer defaults** (#198, PR 1). These apply
+  wherever the Kafka transport runs: on Databricks (where `auto` selects
+  it) and with `provider.transport: kafka` elsewhere.
+  - Reads fail on data loss. `failOnDataLoss` was forced to `false`, which
+    silently skipped offsets past the Event Hub's retention; it now
+    defaults to `true`. Set `provider.kafka.failOnDataLoss: false` to keep
+    the old behavior.
+  - A Kafka batch read (`read_entity`) starting at `latest`, the default
+    `provider.startingPosition`, now fails with a clear error before
+    loading; Spark rejected that range anyway. Set
+    `provider.startingPosition: earliest` or
+    `provider.kafka.startingOffsets` for batch reads.
+  - `$Default` is no longer sent as `kafka.group.id`. Spark generates a
+    unique group per query and the checkpoint records progress, so queries
+    no longer share a group by accident. A named
+    `provider.eventhub.consumerGroup` still becomes `kafka.group.id`, with a
+    warning that concurrent queries must not share it.
+  - The SASL login module follows the runtime: the Databricks-shaded class
+    on Databricks, the Apache Kafka class on Synapse, Fabric and other
+    runtimes, where the shaded class does not exist.
+    `provider.kafka.loginModule` overrides it.
+  - The connection string is used as supplied. `EntityPath` is no longer
+    appended for Kafka; an Event Hub-scoped connection string keeps its own.
+    When `provider.eventhub.name` is unset, `EntityPath` names the Event
+    Hub, and the two must match when both are set.
+  - `check_entity_exists` validates the streaming configuration, so a
+    stream-only entity starting at `latest` is valid.
+
 ## [0.14.6] - 2026-12-28
 
 ### Added

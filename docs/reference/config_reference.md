@@ -419,24 +419,45 @@ not a single `.csv` file — merge them downstream if a single file is required.
 
 ### EventHub Provider (`provider_type: eventhub`)
 
-- `provider.eventhub.connectionString`: Event Hubs connection string.
-- `provider.eventhub.name`: Event Hub name.
+- `provider.eventhub.connectionString`: Event Hubs SAS connection string,
+  namespace-level or scoped to one Event Hub. Both transports use it as
+  supplied; Kindling does not append `EntityPath`.
+- `provider.eventhub.name`: Event Hub name (the Kafka topic). Optional when
+  the connection string carries `EntityPath`; must match it when both are
+  set.
 - `provider.eventhub.consumerGroup`: Consumer group (default `$Default`).
+  The `eventhubs` transport reads through it. The Kafka transport does not
+  map `$Default`: Spark generates a unique Kafka group per query and the
+  checkpoint records progress. Any other value becomes `kafka.group.id`;
+  queries that share a group ID interfere, so give each query its own (or
+  use `provider.kafka.groupIdPrefix`).
 - `provider.transport`: `auto` (default), `kafka`, or `eventhubs`. On
   Databricks, `auto` resolves to Kafka, which is the only transport accepted
   for declarable Lakeflow streaming-source lowering. The legacy `eventhubs`
   connector can still be selected explicitly for runner usage on supported
   runtimes, but Lakeflow declarations reject it before emission.
 - `provider.startingPosition`: `earliest` | `latest` or JSON offset specification (default `latest`).
-  Kafka declarative reads support only `earliest` and `latest`; JSON Event
-  Hubs offset specifications are legacy-connector-only.
+  The Kafka transport supports only `earliest` and `latest`; JSON Event
+  Hubs offset specifications are legacy-connector-only (use
+  `provider.kafka.startingOffsets` for Kafka partition offsets). A Kafka
+  batch read (`read_entity`) cannot start at `latest`, the default: set
+  `earliest` or explicit offsets for batch reads, and stream to read from
+  the latest offset.
 - `provider.maxEventsPerTrigger`: Max events per micro-batch (streaming only).
-- `provider.receiverTimeout`: Receiver timeout (ms).
+- `provider.receiverTimeout`: Receiver timeout (ms; `eventhubs` transport only).
 - `provider.operationTimeout`: Operation timeout (ms).
 - `provider.kafka.<option>`: Any Kafka transport connector option, passed
   through verbatim with the `kafka.` prefix stripped (e.g.
   `provider.kafka.includeHeaders: true` includes Kafka record headers as a
   `headers` column; Kafka transport only).
+- `provider.kafka.failOnDataLoss`: Kafka transport; default `true`, so a
+  read fails instead of skipping offsets that are no longer available (for
+  example, past the Event Hub's retention). Set `false` to accept the gap.
+- `provider.kafka.loginModule`: Kafka transport; the SASL PLAIN login module
+  class. Defaults to the Databricks-shaded
+  `kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule` on
+  Databricks and `org.apache.kafka.common.security.plain.PlainLoginModule`
+  elsewhere. Consumed by the provider, not forwarded to the connector.
 - `provider.preprocess`: Opt-in payload mode, applied identically to batch
   and streaming reads after transport-specific reading and normalization —
   a pipe consuming this entity never needs to know whether Kafka or the

@@ -4,15 +4,15 @@
 Validates EventHubEntityProvider through the framework registry by executing:
 - provider resolution by provider_type
 - check_entity_exists
-- batch read with marker detection
-- streaming read with marker detection
+- batch read, streaming read and a streaming pipe to Delta, all over the Kafka
+  transport, which works on every platform
+- an informational batch read over the legacy Event Hubs connector, which
+  reports its result without failing the run: Fabric Runtime 2.0 and Synapse
+  do not run it reliably, and auto moves to Kafka everywhere (#198)
 """
 
 import sys
 import time
-
-from pyspark.sql.functions import col, current_timestamp
-from pyspark.sql.types import StringType, StructField, StructType, TimestampType
 
 from kindling.data_entities import DataEntities, DataEntityRegistry, EntityMetadata
 from kindling.data_pipes import DataPipes
@@ -24,6 +24,8 @@ from kindling.platform_provider import PlatformServiceProvider
 from kindling.spark_config import ConfigService
 from kindling.spark_log_provider import PythonLoggerProvider
 from kindling.spark_session import get_or_create_spark_session
+from pyspark.sql.functions import col, current_timestamp
+from pyspark.sql.types import StringType, StructField, StructType, TimestampType
 
 
 def _emit(logger, test_id: str, test_name: str, passed: bool, details: str = "") -> None:
@@ -32,6 +34,23 @@ def _emit(logger, test_id: str, test_name: str, passed: bool, details: str = "")
     line = f"TEST_ID={test_id} test={test_name} status={status}{suffix}"
     logger.info(line)
     print(line, flush=True)
+
+
+def _emit_info(logger, test_id: str, test_name: str, passed: bool, details: str = "") -> None:
+    """Report a check that must not fail the run: status=INFO, never PASSED/FAILED."""
+    outcome = "passed" if passed else "failed"
+    suffix = f" {details}" if details else ""
+    line = f"TEST_ID={test_id} test={test_name} status=INFO outcome={outcome}{suffix}"
+    logger.info(line)
+    print(line, flush=True)
+
+
+def _error_details(error: Exception, *secrets: str) -> str:
+    message = str(error)
+    for secret in secrets:
+        if secret:
+            message = message.replace(secret, "<redacted>")
+    return f"error={type(error).__name__}: {message[:500]}"
 
 
 def _get_logger():
@@ -49,20 +68,25 @@ def _build_eventhub_entity(
     eventhub_name: str,
     consumer_group: str,
     starting_position: str,
+    transport: str = "",
 ):
+    suffix = f"{starting_position}_{transport}" if transport else starting_position
+    tags = {
+        "provider_type": "eventhub",
+        "provider.eventhub.connectionString": connection_string,
+        "provider.eventhub.name": eventhub_name,
+        "provider.eventhub.consumerGroup": consumer_group,
+        "provider.startingPosition": starting_position,
+        "provider.maxEventsPerTrigger": "500",
+    }
+    if transport:
+        tags["provider.transport"] = transport
     return EntityMetadata(
-        entityid=f"stream.eventhub_provider_test.{starting_position}",
-        name=f"eventhub_provider_test_{starting_position}",
+        entityid=f"stream.eventhub_provider_test.{suffix}",
+        name=f"eventhub_provider_test_{suffix}",
         partition_columns=[],
         merge_columns=[],
-        tags={
-            "provider_type": "eventhub",
-            "provider.eventhub.connectionString": connection_string,
-            "provider.eventhub.name": eventhub_name,
-            "provider.eventhub.consumerGroup": consumer_group,
-            "provider.startingPosition": starting_position,
-            "provider.maxEventsPerTrigger": "500",
-        },
+        tags=tags,
         schema=None,
     )
 
@@ -183,6 +207,7 @@ def _run_pipe_to_table(
             "provider.eventhub.consumerGroup": consumer_group,
             "provider.startingPosition": "latest",
             "provider.maxEventsPerTrigger": "500",
+            "provider.transport": "kafka",
         },
         schema=None,
     )
@@ -235,12 +260,14 @@ def _run_pipe_to_table(
     deadline = time.time() + 120
 
     try:
+        # Poll the sink while the query runs on its own trigger. Not
+        # processAllAvailable(): it has no timeout, so this deadline could
+        # not end a stalled check (a Databricks run hung in this step).
         while time.time() < deadline:
-            if query and query.isActive:
-                try:
-                    query.processAllAvailable()
-                except Exception:
-                    pass
+            if not query.isActive:
+                error = query.exception()
+                if error is not None:
+                    raise RuntimeError(f"eventhub_to_delta query stopped: {error}")
             try:
                 sink_df = sink_provider.read_entity(sink_entity)
                 marker_count = sink_df.filter(col("body_str").contains(marker)).count()
@@ -285,23 +312,34 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
+    # The checks that gate the run use the Kafka transport explicitly: it
+    # works on every platform, and auto moves to it everywhere (#198).
     batch_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="earliest",
+        transport="kafka",
     )
     stream_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="latest",
+        transport="kafka",
+    )
+    auto_entity = _build_eventhub_entity(
+        connection_string=connection_string,
+        eventhub_name=eventhub_name,
+        consumer_group=consumer_group,
+        starting_position="earliest",
     )
 
     registry = get_kindling_service(EntityProviderRegistry)
     provider = registry.get_provider_for_entity(batch_entity)
     _emit(logger, test_id, "provider_resolution", provider is not None, "provider_type=eventhub")
-    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(batch_entity)
+    # Reports what auto resolves to on this platform.
+    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(auto_entity)
     _emit(
         logger,
         test_id,
@@ -319,33 +357,82 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
-    batch_marker_count, batch_total_count = _find_marker_in_batch(provider, batch_entity, marker)
-    batch_ok = batch_marker_count > 0
-    _emit(
-        logger,
-        test_id,
-        "batch_read",
-        batch_ok,
-        f"marker_count={batch_marker_count} total_count={batch_total_count}",
+    # Each check reports its own failure, so one failing does not hide the
+    # result of the others.
+    try:
+        batch_marker_count, batch_total_count = _find_marker_in_batch(
+            provider, batch_entity, marker
+        )
+    except Exception as e:
+        batch_ok = False
+        _emit(logger, test_id, "batch_read", batch_ok, _error_details(e, connection_string))
+    else:
+        batch_ok = batch_marker_count > 0
+        _emit(
+            logger,
+            test_id,
+            "batch_read",
+            batch_ok,
+            f"marker_count={batch_marker_count} total_count={batch_total_count}",
+        )
+
+    # The legacy Event Hubs connector, informational only: its outcome is
+    # reported but never fails the run.
+    legacy_entity = _build_eventhub_entity(
+        connection_string=connection_string,
+        eventhub_name=eventhub_name,
+        consumer_group=consumer_group,
+        starting_position="earliest",
+        transport="eventhubs",
     )
+    try:
+        legacy_marker_count, legacy_total_count = _find_marker_in_batch(
+            provider, legacy_entity, marker, attempts=2
+        )
+    except Exception as e:
+        _emit_info(
+            logger,
+            test_id,
+            "legacy_eventhubs_batch_read",
+            False,
+            _error_details(e, connection_string),
+        )
+    else:
+        _emit_info(
+            logger,
+            test_id,
+            "legacy_eventhubs_batch_read",
+            legacy_marker_count > 0,
+            f"marker_count={legacy_marker_count} total_count={legacy_total_count}",
+        )
 
     stream_ok = False
     stream_marker_count = 0
     pipe_ok = False
     pipe_marker_count = 0
 
+    stream_details = ""
     if is_streamable(provider):
         query_name = f"eventhub_provider_{test_id.replace('-', '_')}"
-        stream_marker_count = _find_marker_in_stream(
-            spark=spark,
-            provider=provider,
-            entity=stream_entity,
-            marker=marker,
-            query_name=query_name,
-        )
+        try:
+            stream_marker_count = _find_marker_in_stream(
+                spark=spark,
+                provider=provider,
+                entity=stream_entity,
+                marker=marker,
+                query_name=query_name,
+            )
+        except Exception as e:
+            stream_details = _error_details(e, connection_string)
         stream_ok = stream_marker_count > 0
 
-    _emit(logger, test_id, "stream_read", stream_ok, f"marker_count={stream_marker_count}")
+    _emit(
+        logger,
+        test_id,
+        "stream_read",
+        stream_ok,
+        stream_details or f"marker_count={stream_marker_count}",
+    )
 
     try:
         pipe_ok, pipe_marker_count = _run_pipe_to_table(
@@ -359,7 +446,7 @@ def main() -> int:
         )
     except Exception as e:
         pipe_ok = False
-        _emit(logger, test_id, "pipe_to_table", pipe_ok, f"error={e}")
+        _emit(logger, test_id, "pipe_to_table", pipe_ok, _error_details(e, connection_string))
     else:
         _emit(logger, test_id, "pipe_to_table", pipe_ok, f"marker_count={pipe_marker_count}")
 

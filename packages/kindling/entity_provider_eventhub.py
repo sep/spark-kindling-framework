@@ -25,6 +25,7 @@ from .entity_provider import (
 )
 from .entity_provider_eventhub_declaration import (
     DECLARABLE_SUPPORTED_TAGS,
+    KAFKA_PROVIDER_OPTIONS,
 )
 from .entity_provider_eventhub_declaration import TRANSPORT_AUTO as _TRANSPORT_AUTO
 from .entity_provider_eventhub_declaration import (
@@ -33,9 +34,11 @@ from .entity_provider_eventhub_declaration import (
 from .entity_provider_eventhub_declaration import TRANSPORT_KAFKA as _TRANSPORT_KAFKA
 from .entity_provider_eventhub_declaration import (
     build_streaming_source_spec,
+    is_default_consumer_group,
+    kafka_login_module,
     parse_connection_string,
+    resolve_eventhub_name,
     resolve_transport,
-    with_entity_path,
 )
 from .injection import GlobalInjector
 from .spark_config import ConfigService, get_or_create_spark_session
@@ -485,17 +488,40 @@ class EventHubEntityProvider(
     **Platform Support:**
     - Fabric/Synapse: Event Hubs Spark connector is the default
     - Databricks: Kafka transport is the default
+    - The Kafka transport works on every platform with provider.transport: kafka
 
-    Provider configuration options (via entity tags with 'provider.' prefix):
-    - provider.eventhub.connectionString: Event Hub connection string (required)
-    - provider.eventhub.name: Event Hub name (required)
+    Provider configuration options (via entity tags with 'provider.' prefix).
+    These apply to both transports:
+    - provider.eventhub.connectionString: Event Hub connection string
+      (required). A namespace-level or Event Hub-scoped SAS connection
+      string; it is used as supplied.
+    - provider.eventhub.name: Event Hub name (required unless the
+      connection string carries EntityPath; must match it when both are set)
     - provider.transport: "auto" (default), "eventhubs", or "kafka"
-    - provider.startingPosition: Where to start reading (default: "latest")
-      Values: "earliest", "latest", or JSON offset specification
-    - provider.eventhub.consumerGroup: Consumer group (default: "$Default")
+    - provider.startingPosition: Where a read starts (default: "latest").
+      "earliest" or "latest"; the eventhubs transport also accepts a JSON
+      position specification. A Kafka batch read cannot start at "latest".
+    - provider.eventhub.consumerGroup: Consumer group (default: "$Default").
+      The eventhubs transport reads through it. The Kafka transport leaves
+      "$Default" unmapped, so Spark uses a unique group per query and the
+      checkpoint records progress; another value becomes kafka.group.id,
+      which concurrent queries must not share.
     - provider.maxEventsPerTrigger: Max events per micro-batch (streaming only)
-    - provider.receiverTimeout: Receiver timeout in milliseconds
     - provider.operationTimeout: Operation timeout in milliseconds
+
+    eventhubs transport only:
+    - provider.receiverTimeout: Receiver timeout in milliseconds
+
+    Kafka transport only:
+    - provider.kafka.<option>: forwarded to the Kafka connector as <option>,
+      for example provider.kafka.includeHeaders, provider.kafka.startingOffsets
+      (JSON partition offsets) or provider.kafka.groupIdPrefix.
+    - provider.kafka.failOnDataLoss: defaults to true, so a read fails
+      instead of skipping offsets that are no longer available (for example,
+      past retention). Set false to accept the gap.
+    - provider.kafka.loginModule: SASL PLAIN login module class. Defaults
+      to the Databricks-shaded class on Databricks and the Apache Kafka class
+      elsewhere.
     - provider.preprocess: Opt-in payload mode, applied identically to batch
       and streaming reads after transport normalization. Unset by default,
       so raw transport-shaped output (binary body, Kafka header arrays) is
@@ -554,6 +580,12 @@ class EventHubEntityProvider(
     - properties: map<string, string>
     - systemProperties: map<string, string>
 
+    The Kafka transport fills body and enqueuedTime (from value and
+    timestamp) and returns sequenceNumber, publisher, partitionKey,
+    properties and systemProperties as null. It keeps Kafka's own columns:
+    key (binary), topic (string), partition (int), offset (long) and
+    timestampType (int).
+
     Use `.selectExpr("cast(body as string) as json")` to parse JSON payloads.
     """
 
@@ -581,9 +613,6 @@ class EventHubEntityProvider(
     def _parse_connection_string(self, connection_string: str) -> dict:
         return parse_connection_string(connection_string)
 
-    def _with_entity_path(self, connection_string: str, eventhub_name: str) -> str:
-        return with_entity_path(connection_string, eventhub_name)
-
     def streaming_source_spec(self, entity_metadata: EntityMetadata) -> StreamingSourceSpec:
         """Return an inert, secret-safe declaration spec for Lakeflow lowering."""
         config = self._get_provider_config(entity_metadata)
@@ -604,15 +633,13 @@ class EventHubEntityProvider(
         """
         # Required fields
         connection_string = provider_config.get("eventhub.connectionString")
-        eventhub_name = provider_config.get("eventhub.name")
 
         if not connection_string:
             raise ValueError(
                 "Event Hub provider requires 'eventhub.connectionString' in provider_config"
             )
 
-        if not eventhub_name:
-            raise ValueError("Event Hub provider requires 'eventhub.name' in provider_config")
+        eventhub_name = resolve_eventhub_name(provider_config)
 
         encrypted_connection_string = self._encrypt_connection_string(connection_string)
 
@@ -654,21 +681,22 @@ class EventHubEntityProvider(
         return eh_config
 
     def _build_kafka_config(self, provider_config: dict, *, streaming: bool) -> dict:
-        connection_string = provider_config.get("eventhub.connectionString")
-        eventhub_name = provider_config.get("eventhub.name")
+        connection_string = str(provider_config.get("eventhub.connectionString") or "").strip()
 
         if not connection_string:
             raise ValueError(
                 "Event Hub provider requires 'eventhub.connectionString' in provider_config"
             )
 
-        if not eventhub_name:
-            raise ValueError("Event Hub provider requires 'eventhub.name' in provider_config")
-
+        eventhub_name = resolve_eventhub_name(provider_config)
         parts = self._parse_connection_string(connection_string)
         namespace_host = parts["Endpoint"].replace("sb://", "", 1).rstrip("/")
-        kafka_password = self._with_entity_path(connection_string, eventhub_name)
-        escaped_password = kafka_password.replace("\\", "\\\\").replace('"', '\\"')
+        # The SASL password is the connection string exactly as supplied. The
+        # Kafka endpoint takes the Event Hub from the topic, so a namespace
+        # connection string needs no EntityPath; an Event Hub-scoped one keeps
+        # the EntityPath its key is bound to.
+        escaped_password = connection_string.replace("\\", "\\\\").replace('"', '\\"')
+        login_module = kafka_login_module(provider_config, self.platform)
 
         kafka_config = {
             "kafka.bootstrap.servers": f"{namespace_host}:9093",
@@ -676,15 +704,27 @@ class EventHubEntityProvider(
             "kafka.security.protocol": "SASL_SSL",
             "kafka.sasl.mechanism": "PLAIN",
             "kafka.sasl.jaas.config": (
-                "kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule "
+                f"{login_module} "
                 f'required username="$ConnectionString" password="{escaped_password}";'
             ),
-            "failOnDataLoss": "false",
+            # Fail rather than skip when offsets are no longer available (for
+            # example, past the Event Hub's retention). Set
+            # provider.kafka.failOnDataLoss: false to accept the gap.
+            "failOnDataLoss": "true",
         }
 
-        consumer_group = provider_config.get("eventhub.consumerGroup", "$Default")
-        if consumer_group:
-            kafka_config["kafka.group.id"] = str(consumer_group)
+        # Structured Streaming tracks progress in its checkpoint, not in a
+        # Kafka consumer group, and queries sharing a group.id interfere. The
+        # Event Hubs $Default group is therefore not mapped; Spark generates a
+        # unique group per query. A named group is passed through on request.
+        consumer_group = provider_config.get("eventhub.consumerGroup")
+        if not is_default_consumer_group(consumer_group):
+            kafka_config["kafka.group.id"] = str(consumer_group).strip()
+            self.logger.warning(
+                f"Event Hub '{eventhub_name}': Kafka transport uses consumer group "
+                f"'{str(consumer_group).strip()}' as kafka.group.id; concurrent queries "
+                "must not share it"
+            )
 
         starting_position = str(provider_config.get("startingPosition", "latest") or "latest")
         if starting_position not in {"earliest", "latest"}:
@@ -709,8 +749,25 @@ class EventHubEntityProvider(
         # verbatim as a Kafka connector option (prefix stripped), e.g.
         # provider.kafka.includeHeaders=true -> .option("includeHeaders", "true").
         # This covers any Kafka reader/writer option without each one
-        # needing its own named mapping above.
-        kafka_config.update(self._extract_prefixed_options(provider_config, "kafka"))
+        # needing its own named mapping above. Settings the provider consumes
+        # itself (provider.kafka.loginModule) are not forwarded.
+        kafka_config.update(
+            {
+                name: value
+                for name, value in self._extract_prefixed_options(provider_config, "kafka").items()
+                if name not in KAFKA_PROVIDER_OPTIONS
+            }
+        )
+
+        # A bounded batch read needs a start Kafka can resolve before the end:
+        # 'latest' would be both ends of the range, and Spark rejects it.
+        if not streaming and kafka_config["startingOffsets"].strip().lower() == "latest":
+            raise ValueError(
+                f"Event Hub '{eventhub_name}': a Kafka batch read cannot start at 'latest'. "
+                "Set provider.startingPosition to 'earliest', or "
+                "provider.kafka.startingOffsets to JSON partition offsets, for batch reads; "
+                "use read_entity_as_stream to read from the latest offset"
+            )
 
         return kafka_config
 
@@ -948,8 +1005,6 @@ class EventHubEntityProvider(
 
         try:
             connection_string = str(config.get("eventhub.connectionString", ""))
-            has_entity_path = "EntityPath=" in connection_string
-            has_eventhub_name = bool(config.get("eventhub.name"))
             required_segments = ("Endpoint=", "SharedAccessKeyName=", "SharedAccessKey=")
 
             if not all(segment in connection_string for segment in required_segments):
@@ -959,15 +1014,11 @@ class EventHubEntityProvider(
                 )
                 return False
 
-            if not has_eventhub_name and not has_entity_path:
-                self.logger.warning(
-                    f"Event Hub entity '{entity_metadata.entityid}' check failed: "
-                    "missing event hub name and EntityPath"
-                )
-                return False
-
-            # Validate config shape and connector options construction.
-            self._build_source_config(config, streaming=False)
+            # Validate config shape and connector options construction. The
+            # streaming shape is checked: an Event Hub is a streaming source,
+            # and a stream-only entity (startingPosition 'latest') is valid
+            # even though a Kafka batch read of it is not.
+            self._build_source_config(config, streaming=True)
 
             self.logger.debug(
                 f"Event Hub entity '{entity_metadata.entityid}' configuration is valid"

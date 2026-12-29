@@ -292,3 +292,20 @@ def test_stdout_validator_validate_completion_fails_when_fatal_log_lines_present
     assert result["passed"] is False
     assert result["status"] == "FAILED"
     assert "Fatal errors found in stdout" in result["message"]
+
+
+def test_stdout_validator_failure_message_carries_the_apps_details():
+    validator = StdoutStreamValidator(api_client=None)
+    validator.captured_lines = [
+        "TEST_ID=t1 test=batch_read status=FAILED error=AnalysisException: no source",
+        "TEST_ID=t1 test=stream_read status=FAILED",
+        "TEST_ID=t1 test=pipe_to_table status=PASSED marker_count=1",
+    ]
+
+    results = validator.validate_tests("t1", ["batch_read", "stream_read", "pipe_to_table"])
+
+    assert results["batch_read"]["message"] == (
+        "Test batch_read failed: error=AnalysisException: no source"
+    )
+    assert results["stream_read"]["message"] == "Test stream_read failed"
+    assert results["pipe_to_table"]["passed"] is True

@@ -510,6 +510,7 @@ class TestAmqpHeaderDecodingIntegration:
             "provider.transport": "kafka",
             "provider.eventhub.connectionString": _connection_string(),
             "provider.eventhub.name": "my-hub",
+            "provider.startingPosition": "earliest",
             "provider.preprocess": "kafka",
             "provider.amqp_headers": "true" if amqp_headers else "false",
         }
@@ -736,6 +737,7 @@ class TestEventHubDeclarableStreamingSourceOnSpark:
                 "provider.transport": "kafka",
                 "provider.eventhub.connectionString": _connection_string(),
                 "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
             }
         )
         provider.spark.read.format.return_value.options.return_value.load.return_value = (
