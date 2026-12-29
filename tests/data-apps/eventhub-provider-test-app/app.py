@@ -260,12 +260,14 @@ def _run_pipe_to_table(
     deadline = time.time() + 120
 
     try:
+        # Poll the sink while the query runs on its own trigger. Not
+        # processAllAvailable(): it has no timeout, so this deadline could
+        # not end a stalled check (a Databricks run hung in this step).
         while time.time() < deadline:
-            if query and query.isActive:
-                try:
-                    query.processAllAvailable()
-                except Exception:
-                    pass
+            if not query.isActive:
+                error = query.exception()
+                if error is not None:
+                    raise RuntimeError(f"eventhub_to_delta query stopped: {error}")
             try:
                 sink_df = sink_provider.read_entity(sink_entity)
                 marker_count = sink_df.filter(col("body_str").contains(marker)).count()
