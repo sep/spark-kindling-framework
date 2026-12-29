@@ -4,6 +4,16 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **`StreamingOrchestrator.run()` no longer hangs at shutdown on Spark
+  Connect.** When a query was stopped from another thread as a run ended,
+  removing the streaming listener could deadlock in PySpark's Spark Connect
+  listener bus (PySpark 4.0 to 4.1), and `run()` never returned. This was seen
+  on a Databricks Standard access mode cluster. Shutdown now waits at most 10
+  seconds for the listener removal, logs a warning if it is still blocked, and
+  finishes. Classic Spark sessions are unaffected.
+
 ## [0.14.7] - 2026-12-29
 
 ### Changed

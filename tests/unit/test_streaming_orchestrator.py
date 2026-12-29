@@ -317,3 +317,67 @@ def test_stopped_signal_names_the_run_it_stopped():
     orchestrator.stop()
 
     assert stopped == [{"run_id": result.run_id, "stopped_query_count": 2}]
+
+
+class RecordingLogger(FakeLogger):
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, message, *args, **kwargs):
+        self.warnings.append(message)
+
+
+def test_run_returns_when_removing_the_listener_blocks(monkeypatch):
+    """Spark Connect's listener bus can deadlock removing a listener while a
+    query's terminated event is in flight; run() must still return."""
+    import threading
+    import time
+
+    import kindling.streaming_orchestrator as orchestrator_module
+
+    monkeypatch.setattr(orchestrator_module, "_REMOVE_LISTENER_TIMEOUT_S", 0.2, raising=False)
+    orchestrator = make_orchestrator()
+    logger = RecordingLogger()
+    orchestrator.logger = logger
+    release = threading.Event()
+    orchestrator.query_manager.spark.streams.removeListener = lambda _listener: release.wait()
+
+    def stop_queries_soon():
+        # Like the controller thread in the system test: stop the queries
+        # from outside while run() waits.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            queries = list(orchestrator.query_manager._queries)
+            if len(queries) == 2:
+                for query_id in queries:
+                    orchestrator.query_manager.stop_query(query_id)
+                return
+            time.sleep(0.01)
+
+    stopper = threading.Thread(target=stop_queries_soon, daemon=True)
+    try:
+        stopper.start()
+        started = time.time()
+        result = orchestrator.run(make_plan(), timeout=2.0, poll_interval=0.01)
+        elapsed = time.time() - started
+    finally:
+        release.set()
+
+    assert result.success_count == 2
+    assert elapsed < 2.0
+    assert orchestrator.streaming_listener.stopped == 1
+    assert orchestrator.get_status().listener_registered is False
+    assert any("did not finish within 0.2s" in message for message in logger.warnings)
+
+
+def test_stop_runtime_removes_the_listener():
+    orchestrator = make_orchestrator()
+    logger = RecordingLogger()
+    orchestrator.logger = logger
+    orchestrator.start_runtime()
+
+    orchestrator.stop_runtime()
+
+    assert orchestrator.query_manager.spark.streams.listeners == []
+    assert orchestrator.get_status().listener_registered is False
+    assert logger.warnings == []

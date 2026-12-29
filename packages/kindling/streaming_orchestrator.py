@@ -10,6 +10,7 @@ This service owns the lifecycle around streaming execution:
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from contextlib import nullcontext
@@ -40,6 +41,9 @@ from kindling.streaming_query_manager import (
 )
 from kindling.streaming_recovery_manager import StreamingRecoveryManager
 from kindling.trace_ops import COMPONENT_STREAMING, tracing_gates
+
+# How long shutdown waits for spark.streams.removeListener to return.
+_REMOVE_LISTENER_TIMEOUT_S = 10.0
 
 
 @dataclass
@@ -396,15 +400,42 @@ class StreamingOrchestrator(SignalEmitter):
         if self._listener_registered and spark is not None:
             remove_listener = getattr(spark.streams, "removeListener", None)
             if callable(remove_listener):
-                try:
-                    remove_listener(self.streaming_listener)
-                except Exception:
-                    pass
+                self._remove_listener_bounded(remove_listener)
             self._listener_registered = False
 
         self.streaming_listener.stop()
         self._current_result = None
         self._query_ids_by_pipe = {}
+
+    def _remove_listener_bounded(self, remove_listener) -> None:
+        """Remove the streaming listener, waiting at most a bounded time.
+
+        Spark Connect's client listener bus holds its lock while it joins its
+        event thread, and that thread needs the same lock to deliver an event.
+        A removal that races a query's terminated event (a query stopped from
+        another thread as the run ends) never returns; PySpark 4.0 to 4.1 all
+        do this. A removal still blocked after the wait is left on a daemon
+        thread so shutdown can finish.
+        """
+
+        def _remove() -> None:
+            try:
+                remove_listener(self.streaming_listener)
+            except Exception:
+                pass
+
+        remover = threading.Thread(
+            target=_remove, name="KindlingRemoveStreamingListener", daemon=True
+        )
+        remover.start()
+        remover.join(timeout=_REMOVE_LISTENER_TIMEOUT_S)
+        if remover.is_alive():
+            self.logger.warning(
+                "Removing the streaming listener did not finish within "
+                f"{_REMOVE_LISTENER_TIMEOUT_S:g}s; continuing shutdown. On Spark Connect a "
+                "removal that races a query's terminated event deadlocks in PySpark's "
+                "listener bus."
+            )
 
     @staticmethod
     def _resolve_pipe_options(
