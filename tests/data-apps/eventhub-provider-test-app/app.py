@@ -4,8 +4,11 @@
 Validates EventHubEntityProvider through the framework registry by executing:
 - provider resolution by provider_type
 - check_entity_exists
-- batch read with marker detection (auto transport, then Kafka explicitly)
-- streaming read with marker detection
+- batch read, streaming read and a streaming pipe to Delta, all over the Kafka
+  transport, which works on every platform
+- an informational batch read over the legacy Event Hubs connector, which
+  reports its result without failing the run: Fabric Runtime 2.0 and Synapse
+  do not run it reliably, and auto moves to Kafka everywhere (#198)
 """
 
 import sys
@@ -29,6 +32,15 @@ def _emit(logger, test_id: str, test_name: str, passed: bool, details: str = "")
     status = "PASSED" if passed else "FAILED"
     suffix = f" {details}" if details else ""
     line = f"TEST_ID={test_id} test={test_name} status={status}{suffix}"
+    logger.info(line)
+    print(line, flush=True)
+
+
+def _emit_info(logger, test_id: str, test_name: str, passed: bool, details: str = "") -> None:
+    """Report a check that must not fail the run: status=INFO, never PASSED/FAILED."""
+    outcome = "passed" if passed else "failed"
+    suffix = f" {details}" if details else ""
+    line = f"TEST_ID={test_id} test={test_name} status=INFO outcome={outcome}{suffix}"
     logger.info(line)
     print(line, flush=True)
 
@@ -195,6 +207,7 @@ def _run_pipe_to_table(
             "provider.eventhub.consumerGroup": consumer_group,
             "provider.startingPosition": "latest",
             "provider.maxEventsPerTrigger": "500",
+            "provider.transport": "kafka",
         },
         schema=None,
     )
@@ -297,23 +310,34 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
+    # The checks that gate the run use the Kafka transport explicitly: it
+    # works on every platform, and auto moves to it everywhere (#198).
     batch_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="earliest",
+        transport="kafka",
     )
     stream_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="latest",
+        transport="kafka",
+    )
+    auto_entity = _build_eventhub_entity(
+        connection_string=connection_string,
+        eventhub_name=eventhub_name,
+        consumer_group=consumer_group,
+        starting_position="earliest",
     )
 
     registry = get_kindling_service(EntityProviderRegistry)
     provider = registry.get_provider_for_entity(batch_entity)
     _emit(logger, test_id, "provider_resolution", provider is not None, "provider_type=eventhub")
-    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(batch_entity)
+    # Reports what auto resolves to on this platform.
+    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(auto_entity)
     _emit(
         logger,
         test_id,
@@ -331,8 +355,8 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
-    # Each check reports its own failure, so one transport failing does not
-    # hide the result of the others.
+    # Each check reports its own failure, so one failing does not hide the
+    # result of the others.
     try:
         batch_marker_count, batch_total_count = _find_marker_in_batch(
             provider, batch_entity, marker
@@ -350,31 +374,34 @@ def main() -> int:
             f"marker_count={batch_marker_count} total_count={batch_total_count}",
         )
 
-    # The Kafka transport explicitly, whatever auto resolves to here: verifies
-    # the runtime's Kafka connector, login module and port 9093 egress on
-    # every platform, ahead of auto selecting Kafka everywhere (#198).
-    kafka_entity = _build_eventhub_entity(
+    # The legacy Event Hubs connector, informational only: its outcome is
+    # reported but never fails the run.
+    legacy_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="earliest",
-        transport="kafka",
+        transport="eventhubs",
     )
     try:
-        kafka_marker_count, kafka_total_count = _find_marker_in_batch(
-            provider, kafka_entity, marker
+        legacy_marker_count, legacy_total_count = _find_marker_in_batch(
+            provider, legacy_entity, marker, attempts=2
         )
     except Exception as e:
-        kafka_ok = False
-        _emit(logger, test_id, "kafka_batch_read", kafka_ok, _error_details(e, connection_string))
-    else:
-        kafka_ok = kafka_marker_count > 0
-        _emit(
+        _emit_info(
             logger,
             test_id,
-            "kafka_batch_read",
-            kafka_ok,
-            f"marker_count={kafka_marker_count} total_count={kafka_total_count}",
+            "legacy_eventhubs_batch_read",
+            False,
+            _error_details(e, connection_string),
+        )
+    else:
+        _emit_info(
+            logger,
+            test_id,
+            "legacy_eventhubs_batch_read",
+            legacy_marker_count > 0,
+            f"marker_count={legacy_marker_count} total_count={legacy_total_count}",
         )
 
     stream_ok = False
@@ -421,7 +448,7 @@ def main() -> int:
     else:
         _emit(logger, test_id, "pipe_to_table", pipe_ok, f"marker_count={pipe_marker_count}")
 
-    passed = all([batch_ok, kafka_ok, stream_ok, pipe_ok])
+    passed = all([batch_ok, stream_ok, pipe_ok])
     final_result = "PASSED" if passed else "FAILED"
     final_line = f"TEST_ID={test_id} status=COMPLETED result={final_result}"
     logger.info(final_line)

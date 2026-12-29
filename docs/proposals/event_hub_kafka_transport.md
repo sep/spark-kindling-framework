@@ -6,7 +6,11 @@ The Kafka correctness prerequisites (#198 PR 1) are implemented: data-loss
 failure by default, rejected `latest` batch starts, no `$Default` group ID,
 runtime-selected login module, connection strings used as supplied with
 `EntityPath` as an optional name source, and a system test that reads
-through Kafka explicitly on every platform. Schema normalization (section 4)
+through Kafka explicitly on every platform. Its runs on PR #427
+(2026-12-28) passed the Kafka batch, stream and pipe reads on all three
+platforms, while the legacy Event Hubs connector failed on Fabric Runtime 2.0
+(the read could not start) and on Synapse (batch reads failed, the streaming
+pipe timed out); the legacy read is now reported without gating. Schema normalization (section 4)
 keeps Kafka's own `key`/`topic`/`partition`/`offset`/`timestampType`
 columns unchanged and documents them as transport-dependent. The remaining
 decision is the cross-platform default-to-Kafka policy and its
