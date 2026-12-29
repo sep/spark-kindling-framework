@@ -431,11 +431,14 @@ not a single `.csv` file — merge them downstream if a single file is required.
   checkpoint records progress. Any other value becomes `kafka.group.id`;
   queries that share a group ID interfere, so give each query its own (or
   use `provider.kafka.groupIdPrefix`).
-- `provider.transport`: `auto` (default), `kafka`, or `eventhubs`. On
-  Databricks, `auto` resolves to Kafka, which is the only transport accepted
-  for declarable Lakeflow streaming-source lowering. The legacy `eventhubs`
-  connector can still be selected explicitly for runner usage on supported
-  runtimes, but Lakeflow declarations reject it before emission.
+- `provider.transport`: `auto` (default), `kafka`, or `eventhubs`. `auto`
+  resolves to Kafka on every platform: the Event Hub's Kafka endpoint on
+  port 9093, which needs a Standard-tier or higher namespace. `eventhubs`
+  selects the legacy Azure Event Hubs Spark connector, which is deprecated:
+  Synapse and Fabric deprecate it, Databricks runtimes do not include it,
+  each use logs a warning, and Lakeflow declarations reject it. Moving an
+  existing streaming query between transports needs a new checkpoint
+  location, because a checkpoint holds one source's offsets.
 - `provider.startingPosition`: `earliest` | `latest` or JSON offset specification (default `latest`).
   The Kafka transport supports only `earliest` and `latest`; JSON Event
   Hubs offset specifications are legacy-connector-only (use

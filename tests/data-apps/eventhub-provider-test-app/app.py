@@ -4,11 +4,11 @@
 Validates EventHubEntityProvider through the framework registry by executing:
 - provider resolution by provider_type
 - check_entity_exists
-- batch read, streaming read and a streaming pipe to Delta, all over the Kafka
-  transport, which works on every platform
+- auto transport selection, which must resolve to Kafka on every platform
+- batch read, streaming read and a streaming pipe to Delta over that default
 - an informational batch read over the legacy Event Hubs connector, which
-  reports its result without failing the run: Fabric Runtime 2.0 and Synapse
-  do not run it reliably, and auto moves to Kafka everywhere (#198)
+  reports its result without failing the run: it is not available on
+  Databricks and fails on Fabric Runtime 2.0 and Synapse (#198)
 """
 
 import sys
@@ -207,7 +207,6 @@ def _run_pipe_to_table(
             "provider.eventhub.consumerGroup": consumer_group,
             "provider.startingPosition": "latest",
             "provider.maxEventsPerTrigger": "500",
-            "provider.transport": "kafka",
         },
         schema=None,
     )
@@ -312,39 +311,30 @@ def main() -> int:
         print(final_line, flush=True)
         return 1
 
-    # The checks that gate the run use the Kafka transport explicitly: it
-    # works on every platform, and auto moves to it everywhere (#198).
+    # The checks that gate the run use the default (auto) transport, which
+    # resolves to Kafka on every platform (#198).
     batch_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="earliest",
-        transport="kafka",
     )
     stream_entity = _build_eventhub_entity(
         connection_string=connection_string,
         eventhub_name=eventhub_name,
         consumer_group=consumer_group,
         starting_position="latest",
-        transport="kafka",
-    )
-    auto_entity = _build_eventhub_entity(
-        connection_string=connection_string,
-        eventhub_name=eventhub_name,
-        consumer_group=consumer_group,
-        starting_position="earliest",
     )
 
     registry = get_kindling_service(EntityProviderRegistry)
     provider = registry.get_provider_for_entity(batch_entity)
     _emit(logger, test_id, "provider_resolution", provider is not None, "provider_type=eventhub")
-    # Reports what auto resolves to on this platform.
-    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(auto_entity)
+    transport = getattr(provider, "resolve_transport", lambda _entity: "unknown")(batch_entity)
     _emit(
         logger,
         test_id,
         "transport_selection",
-        transport in {"eventhubs", "kafka"},
+        transport == "kafka",
         f"transport={transport}",
     )
 

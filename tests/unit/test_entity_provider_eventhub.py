@@ -128,41 +128,28 @@ def test_build_eventhub_config_falls_back_to_raw_connection_string_when_encrypt_
     assert eh_config["eventhubs.connectionString"] == raw_connection
 
 
-def test_resolve_transport_defaults_to_eventhubs_for_fabric(provider):
+@pytest.mark.parametrize("platform", ["fabric", "synapse", "databricks"])
+def test_auto_transport_resolves_to_kafka_on_every_platform(platform):
+    provider = _provider_on(platform)
     entity = _entity(
         {
             "provider_type": "eventhub",
-            "provider.eventhub.connectionString": (
-                "Endpoint=sb://example.servicebus.windows.net/;"
-                "SharedAccessKeyName=test;"
-                "SharedAccessKey=abc123;"
-            ),
+            "provider.eventhub.connectionString": _connection_string(),
             "provider.eventhub.name": "my-hub",
         }
     )
 
-    assert provider.resolve_transport(entity) == "eventhubs"
+    assert provider.resolve_transport(entity) == "kafka"
 
 
-def test_resolve_transport_defaults_to_eventhubs_for_synapse():
-    logger_provider = MagicMock()
-    logger_provider.get_logger.return_value = MagicMock()
-    config_service = MagicMock()
-    config_service.get.return_value = "synapse"
-
-    with patch(
-        "kindling.entity_provider_eventhub.get_or_create_spark_session", return_value=MagicMock()
-    ):
-        provider = EventHubEntityProvider(logger_provider, config_service)
-
+@pytest.mark.parametrize("platform", ["fabric", "synapse", "databricks"])
+def test_explicit_eventhubs_transport_still_selects_the_legacy_connector(platform):
+    provider = _provider_on(platform)
     entity = _entity(
         {
             "provider_type": "eventhub",
-            "provider.eventhub.connectionString": (
-                "Endpoint=sb://example.servicebus.windows.net/;"
-                "SharedAccessKeyName=test;"
-                "SharedAccessKey=abc123;"
-            ),
+            "provider.transport": "eventhubs",
+            "provider.eventhub.connectionString": _connection_string(),
             "provider.eventhub.name": "my-hub",
         }
     )
@@ -464,25 +451,41 @@ class TestKafkaEntityCheck:
         assert provider.check_entity_exists(entity) is False
 
 
-def test_read_entity_uses_eventhubs_transport_for_fabric(provider):
+def test_read_entity_uses_kafka_transport_by_default_on_fabric(provider):
     entity = _entity(
         {
             "provider_type": "eventhub",
-            "provider.eventhub.connectionString": (
-                "Endpoint=sb://example.servicebus.windows.net/;"
-                "SharedAccessKeyName=test;"
-                "SharedAccessKey=abc123;"
-            ),
+            "provider.eventhub.connectionString": _connection_string(),
             "provider.eventhub.name": "my-hub",
             "provider.startingPosition": "earliest",
         }
     )
-    eventhub_df = MagicMock()
-    provider.spark.read.format.return_value.options.return_value.load.return_value = eventhub_df
+    provider.spark.read.format.return_value.options.return_value.load.return_value = MagicMock()
+
+    provider.read_entity(entity)
+
+    provider.spark.read.format.assert_called_once_with("kafka")
+    provider.logger.warning.assert_not_called()
+
+
+def test_explicit_eventhubs_transport_reads_with_a_deprecation_warning(provider):
+    entity = _entity(
+        {
+            "provider_type": "eventhub",
+            "provider.transport": "eventhubs",
+            "provider.eventhub.connectionString": _connection_string(),
+            "provider.eventhub.name": "my-hub",
+            "provider.startingPosition": "earliest",
+        }
+    )
+    provider.spark.read.format.return_value.options.return_value.load.return_value = MagicMock()
 
     provider.read_entity(entity)
 
     provider.spark.read.format.assert_called_once_with("eventhubs")
+    warnings = [call.args[0] for call in provider.logger.warning.call_args_list]
+    assert any("'my-hub'" in w and "legacy" in w and "'kafka'" in w for w in warnings)
+    assert not any("abc123" in w for w in warnings)
 
 
 def test_read_entity_uses_kafka_transport_for_databricks():
@@ -545,6 +548,14 @@ class TestEventHubPreprocessing:
     """provider.preprocess opt-in DataFrame preprocessing (see
     _PREPROCESS_MODES in kindling.entity_provider_eventhub: "kafka"/"avro")."""
 
+    @pytest.fixture(autouse=True)
+    def _no_active_spark_context(self, monkeypatch):
+        # These reads use the Kafka transport, whose column normalization runs
+        # only with an active SparkContext; another test in the same worker
+        # may have left one. Keep the loaded DataFrame unchanged so these
+        # tests see preprocessing alone.
+        monkeypatch.setattr(SparkContext, "_active_spark_context", None)
+
     def test_read_entity_default_no_preprocess_is_noop(self, provider):
         """Entities that never set provider.preprocess get exactly today's
         output -- no-op, not even a wrapper call."""
@@ -553,6 +564,7 @@ class TestEventHubPreprocessing:
                 "provider_type": "eventhub",
                 "provider.eventhub.connectionString": _connection_string(),
                 "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
             }
         )
         eventhub_df = MagicMock()
@@ -587,6 +599,7 @@ class TestEventHubPreprocessing:
                 "provider_type": "eventhub",
                 "provider.eventhub.connectionString": _connection_string(),
                 "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
                 "provider.preprocess": "does_not_exist",
             }
         )
@@ -616,6 +629,7 @@ class TestEventHubPreprocessing:
                 "provider_type": "eventhub",
                 "provider.eventhub.connectionString": _connection_string(),
                 "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
                 "provider.preprocess": "kafka",
             }
         )
@@ -675,6 +689,7 @@ class TestEventHubPreprocessing:
                 "provider_type": "eventhub",
                 "provider.eventhub.connectionString": _connection_string(secret_value),
                 "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
                 "provider.preprocess": "kafka",
             }
         )
@@ -929,6 +944,7 @@ def test_read_entity_passes_amqp_headers_flag_to_preprocessor(provider, monkeypa
             "provider_type": "eventhub",
             "provider.eventhub.connectionString": _connection_string(),
             "provider.eventhub.name": "my-hub",
+            "provider.startingPosition": "earliest",
             "provider.preprocess": "kafka",
             "provider.amqp_headers": "true",
         }
@@ -1090,7 +1106,7 @@ class TestEventHubDeclarableStreamingSourceSpec:
         assert "abc123" not in rendered
         assert "SharedAccessKey" not in rendered
 
-    def test_fabric_auto_transport_is_invalid_for_lakeflow_spec(self, provider):
+    def test_fabric_auto_transport_lowers_to_kafka(self, provider):
         entity = _entity(
             {
                 "provider_type": "eventhub",
@@ -1101,9 +1117,24 @@ class TestEventHubDeclarableStreamingSourceSpec:
 
         spec = provider.streaming_source_spec(entity)
 
+        assert spec.source_format == "kafka"
+        assert not any(issue.tag == "provider.transport" for issue in spec.validation_issues)
+
+    def test_explicit_eventhubs_transport_is_invalid_for_lakeflow_spec(self, provider):
+        entity = _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.transport": "eventhubs",
+                "provider.eventhub.connectionString": _connection_string(),
+                "provider.eventhub.name": "my-hub",
+            }
+        )
+
+        spec = provider.streaming_source_spec(entity)
+
         assert spec.source_format == "eventhubs"
-        assert any(issue.tag == "provider.transport" for issue in spec.validation_issues)
-        assert "kafka" in str(spec.validation_issues[0])
+        issues = [i for i in spec.validation_issues if i.tag == "provider.transport"]
+        assert issues and "kafka" in str(issues[0])
 
     def test_declarative_source_option_is_not_forwarded_to_kafka_options(self, provider):
         config = {

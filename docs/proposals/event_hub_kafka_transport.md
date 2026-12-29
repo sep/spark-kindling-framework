@@ -1,20 +1,20 @@
 # Event Hub Provider: Kafka-Compatible Transport
 
-**Status:** Partially implemented. `provider.transport` supports
-`auto`/`eventhubs`/`kafka`, and `auto` already selects Kafka on Databricks.
-The Kafka correctness prerequisites (#198 PR 1) are implemented: data-loss
-failure by default, rejected `latest` batch starts, no `$Default` group ID,
-runtime-selected login module, connection strings used as supplied with
-`EntityPath` as an optional name source, and a system test that reads
-through Kafka explicitly on every platform. Its runs on PR #427
-(2026-12-28) passed the Kafka batch, stream and pipe reads on all three
-platforms, while the legacy Event Hubs connector failed on Fabric Runtime 2.0
-(the read could not start) and on Synapse (batch reads failed, the streaming
-pipe timed out); the legacy read is now reported without gating. Schema normalization (section 4)
-keeps Kafka's own `key`/`topic`/`partition`/`offset`/`timestampType`
-columns unchanged and documents them as transport-dependent. The remaining
-decision is the cross-platform default-to-Kafka policy and its
-compatibility rollout for Fabric and Synapse.
+**Status:** Implemented through rollout step 4. The Kafka correctness
+prerequisites (#198 PR 1, #427): data-loss failure by default, rejected
+`latest` batch starts, no `$Default` group ID, runtime-selected login
+module, and connection strings used as supplied with `EntityPath` as an
+optional name source. The default change (#198 PR 2): `auto` selects Kafka
+on every platform and explicit `eventhubs` logs a deprecation warning.
+Schema normalization (section 4) keeps Kafka's own
+`key`/`topic`/`partition`/`offset`/`timestampType` columns unchanged and
+documents them as transport-dependent. The Event Hub system test runs on
+every platform; on PR #427 (2026-12-28) the Kafka batch, stream and pipe
+reads passed on Databricks, Fabric Runtime 2.0 and Synapse, while the legacy
+connector was absent on Databricks, could not start a read on Fabric Runtime
+2.0, and failed batch reads on Synapse. The test reports the legacy read
+without gating on it. Remaining: release with a migration note (step 5) and,
+after the compatibility window, removing the legacy connector (step 6).
 **Scope:** Make the Kafka Spark connector the default transport for the Event
 Hub entity provider across Synapse, Fabric, and Databricks.
 **Target provider:** `eventhub`

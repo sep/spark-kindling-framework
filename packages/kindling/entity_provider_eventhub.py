@@ -485,10 +485,12 @@ class EventHubEntityProvider(
     from Azure Event Hubs. Does not support write operations (Event Hubs are typically
     used as streaming sources).
 
-    **Platform Support:**
-    - Fabric/Synapse: Event Hubs Spark connector is the default
-    - Databricks: Kafka transport is the default
-    - The Kafka transport works on every platform with provider.transport: kafka
+    **Transports:**
+    - Kafka (the default on every platform): reads the Event Hub through its
+      Kafka endpoint (port 9093; Standard tier or above).
+    - eventhubs (legacy, explicit provider.transport: eventhubs only): the
+      Azure Event Hubs Spark connector, which Synapse and Fabric deprecate
+      and Databricks runtimes do not include; selecting it logs a warning.
 
     Provider configuration options (via entity tags with 'provider.' prefix).
     These apply to both transports:
@@ -497,7 +499,8 @@ class EventHubEntityProvider(
       string; it is used as supplied.
     - provider.eventhub.name: Event Hub name (required unless the
       connection string carries EntityPath; must match it when both are set)
-    - provider.transport: "auto" (default), "eventhubs", or "kafka"
+    - provider.transport: "auto" (default; resolves to "kafka"), "kafka", or
+      "eventhubs" (legacy)
     - provider.startingPosition: Where a read starts (default: "latest").
       "earliest" or "latest"; the eventhubs transport also accepts a JSON
       position specification. A Kafka batch read cannot start at "latest".
@@ -608,7 +611,7 @@ class EventHubEntityProvider(
         return self._resolve_transport(config)
 
     def _resolve_transport(self, provider_config: dict) -> str:
-        return resolve_transport(provider_config, self.platform)
+        return resolve_transport(provider_config)
 
     def _parse_connection_string(self, connection_string: str) -> dict:
         return parse_connection_string(connection_string)
@@ -616,7 +619,7 @@ class EventHubEntityProvider(
     def streaming_source_spec(self, entity_metadata: EntityMetadata) -> StreamingSourceSpec:
         """Return an inert, secret-safe declaration spec for Lakeflow lowering."""
         config = self._get_provider_config(entity_metadata)
-        return build_streaming_source_spec(entity_metadata, config, platform=self.platform)
+        return build_streaming_source_spec(entity_metadata, config)
 
     def _build_eventhub_config(self, provider_config: dict) -> dict:
         """
@@ -775,7 +778,18 @@ class EventHubEntityProvider(
         transport = self._resolve_transport(provider_config)
         if transport == self.TRANSPORT_KAFKA:
             return transport, self._build_kafka_config(provider_config, streaming=streaming)
-        return transport, self._build_eventhub_config(provider_config)
+        eventhub_config = self._build_eventhub_config(provider_config)
+        self._warn_legacy_transport(eventhub_config["eventhubs.eventHubName"])
+        return transport, eventhub_config
+
+    def _warn_legacy_transport(self, eventhub_name: str) -> None:
+        self.logger.warning(
+            f"Event Hub '{eventhub_name}': provider.transport 'eventhubs' selects the "
+            "legacy Azure Event Hubs Spark connector, which Synapse and Fabric "
+            "deprecate and Databricks runtimes do not include. Remove "
+            "provider.transport or set it to 'kafka' to use the Kafka transport, which "
+            "is the default on every platform"
+        )
 
     def _normalize_dataframe(
         self, df: DataFrame, transport: str, *, retain_native: bool = False
