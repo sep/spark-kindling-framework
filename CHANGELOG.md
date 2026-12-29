@@ -4,6 +4,8 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+## [0.14.7] - 2026-12-29
+
 ### Changed
 
 - **Event Hub: `auto` selects the Kafka transport on every platform**
@@ -11,18 +13,21 @@ All notable changes to spark-kindling are documented here.
   `provider.transport` used the legacy Azure Event Hubs Spark connector; it
   now reads through the Event Hub's Kafka endpoint, as on Databricks. The
   Event Hub system test passed Kafka batch, streaming and pipe reads on
-  Databricks, Fabric Runtime 2.0 and Synapse. For entities that move:
+  Databricks, Fabric Runtime 2.0 and Synapse. The provider's transport-neutral
+  columns are unchanged, so pipes that read `body` and `enqueuedTime`, or use
+  `provider.preprocess`, see the same data. For entities that move:
   - The namespace must be Standard tier or above, and the cluster needs
     outbound access to port 9093.
-  - The raw columns change: Kafka's `key`, `topic`, `partition` (int),
-    `offset` (long) and `timestampType` (int); `sequenceNumber`,
-    `publisher`, `partitionKey`, `properties` and `systemProperties` are
-    null. `provider.preprocess` output is the same for both transports.
+  - The transport-specific columns change: Kafka's `key`, `topic`,
+    `partition` (int), `offset` (long) and `timestampType` (int);
+    `sequenceNumber`, `publisher`, `partitionKey`, `properties` and
+    `systemProperties` are null.
   - A batch read (`read_entity`) at the default `startingPosition: latest`
     now fails (see the Kafka defaults below); set `earliest`.
-  - A streaming query's checkpoint records Event Hubs connector offsets,
-    which the Kafka source cannot resume from: start the query with a new
-    checkpoint location, choosing `startingPosition` for where it resumes.
+  - Spark does not support changing a streaming query's source across
+    restarts, and the checkpoint holds Event Hubs connector offsets: start
+    the query with a new checkpoint location, choosing `startingPosition`
+    for where it resumes.
   - `provider.receiverTimeout` no longer applies.
   - A Lakeflow declaration with `auto` no longer needs
     `kindling.platform.name: databricks` to pass validation.
