@@ -548,6 +548,14 @@ class TestEventHubPreprocessing:
     """provider.preprocess opt-in DataFrame preprocessing (see
     _PREPROCESS_MODES in kindling.entity_provider_eventhub: "kafka"/"avro")."""
 
+    @pytest.fixture(autouse=True)
+    def _no_active_spark_context(self, monkeypatch):
+        # These reads use the Kafka transport, whose column normalization runs
+        # only with an active SparkContext; another test in the same worker
+        # may have left one. Keep the loaded DataFrame unchanged so these
+        # tests see preprocessing alone.
+        monkeypatch.setattr(SparkContext, "_active_spark_context", None)
+
     def test_read_entity_default_no_preprocess_is_noop(self, provider):
         """Entities that never set provider.preprocess get exactly today's
         output -- no-op, not even a wrapper call."""
