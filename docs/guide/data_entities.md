@@ -654,11 +654,11 @@ query = GlobalInjector.get(PipeStreamStarter).start_pipe_stream(
 query.awaitTermination()
 ```
 
-A batch pipe with `use_watermark` cannot read an Event Hub entity: the read
-fails with an error that points here. A Kafka batch read needs a starting
-offset for every partition, and a batch read cannot find a partition that holds
-no retained events, so a saved cursor cannot bound it. Without `use_watermark`,
-a batch pipe reads the full retained backlog.
+`use_watermark` does not make a batch read of an Event Hub incremental: the
+pipe still reads the full retained backlog on every run, and logs a warning
+that points here. A Kafka batch read needs a starting offset for every
+partition, and a batch read cannot find a partition that holds no retained
+events, so a saved cursor cannot bound it.
 
 ## SCD Type 2 Entities
 

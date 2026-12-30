@@ -446,9 +446,9 @@ not a single `.csv` file — merge them downstream if a single file is required.
   batch read (`read_entity`) cannot start at `latest`, the default: set
   `earliest` or explicit offsets for batch reads, and stream to read from
   the latest offset. A batch read returns the whole retained backlog on
-  every run, and a pipe with `use_watermark` cannot read an Event Hub
-  entity; to read only new events, run a streaming pipe with the
-  `availableNow` trigger (see the Data Entities guide).
+  every run, even in a pipe with `use_watermark`; to read only new events,
+  run a streaming pipe with the `availableNow` trigger (see the Data
+  Entities guide).
 - `provider.maxEventsPerTrigger`: Max events per micro-batch (streaming only).
 - `provider.receiverTimeout`: Receiver timeout (ms; `eventhubs` transport only).
 - `provider.operationTimeout`: Operation timeout (ms).
