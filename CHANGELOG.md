@@ -4,6 +4,18 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Changed
+
+- **A watermarked batch read of an Event Hub entity now says how to read
+  incrementally.** A batch pipe with `use_watermark` still reads every event
+  the Event Hub retains, on every run, because a Kafka batch read cannot be
+  bounded by a saved cursor: it needs a starting offset for every partition.
+  Its warning used to say only that watermarking had no effect; it now names
+  the fix, a streaming pipe run with `start_pipe_stream(pipeid,
+  options={"trigger": {"availableNow": True}})`, whose checkpoint records the
+  position in every partition. The data entities guide has a new "Incremental
+  Event Hub Reads" section.
+
 ### Fixed
 
 - **`StreamingOrchestrator.run()` no longer hangs at shutdown on Spark

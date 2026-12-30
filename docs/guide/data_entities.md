@@ -634,6 +634,32 @@ planning without rendering secret-bearing tag values. Use Kafka transport for
 Lakeflow; the legacy `eventhubs` transport is rejected by declaration
 validation because Lakeflow cannot run that connector.
 
+### Incremental Event Hub Reads
+
+A batch read of an Event Hub entity returns every event the Event Hub still
+retains, on every run. To read only the events that arrived since the last
+run, run the pipe as a stream with the `availableNow` trigger. The query reads
+everything new, then stops; its checkpoint (under
+`kindling.storage.checkpoint_root`) records the position in every partition, so
+the next run starts where this one ended.
+
+```python
+from kindling.injection import GlobalInjector
+from kindling.pipe_streaming import PipeStreamStarter
+
+query = GlobalInjector.get(PipeStreamStarter).start_pipe_stream(
+    "bronze.telemetry.ingest",
+    options={"trigger": {"availableNow": True}},
+)
+query.awaitTermination()
+```
+
+`use_watermark` does not make a batch read of an Event Hub incremental: the
+pipe still reads the full retained backlog on every run, and logs a warning
+that points here. A Kafka batch read needs a starting offset for every
+partition, and a batch read cannot find a partition that holds no retained
+events, so a saved cursor cannot bound it.
+
 ## SCD Type 2 Entities
 
 Entities tagged `scd.type: "2"` automatically receive Slowly Changing Dimension Type 2 write semantics. The framework handles the staged-updates merge, temporal column management, and companion entity registration — no pipe-level boilerplate required.

@@ -1146,3 +1146,60 @@ class TestEventHubDeclarableStreamingSourceSpec:
         kafka_config = provider._build_kafka_config(config, streaming=True)
 
         assert DECLARATIVE_SOURCE_OPTION not in kafka_config
+
+
+class TestWatermarkedBatchRead:
+    """A watermarked batch read cannot track a position in an Event Hub, so
+    it reads the full retained backlog and warns, naming availableNow."""
+
+    def _entity(self):
+        return _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string(),
+                "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
+            }
+        )
+
+    @pytest.mark.parametrize("cursor", [None, '{"my-hub": {"0": 5}}'])
+    def test_reads_the_full_backlog_without_a_cursor(self, provider, cursor):
+        loaded = provider.spark.read.format.return_value.options.return_value.load
+        loaded.return_value = MagicMock()
+
+        df, new_cursor = provider.read_entity_changes(self._entity(), cursor)
+
+        assert df is not None
+        assert new_cursor is None
+        provider.spark.read.format.assert_called_once_with("kafka")
+        assert (
+            provider.spark.read.format.return_value.options.call_args.kwargs["startingOffsets"]
+            == "earliest"
+        )
+
+    def test_warns_and_names_available_now(self, provider):
+        provider.spark.read.format.return_value.options.return_value.load.return_value = MagicMock()
+
+        provider.read_entity_changes(self._entity(), None)
+
+        warnings = [str(c.args[0]) for c in provider.logger.warning.call_args_list]
+        assert any("availableNow" in w and "use_watermark" in w for w in warnings)
+
+    def test_watermark_manager_uses_the_provider_read(self, provider):
+        from kindling.watermarking import WatermarkManager
+
+        provider.spark.read.format.return_value.options.return_value.load.return_value = MagicMock()
+        manager = WatermarkManager.__new__(WatermarkManager)
+        manager.logger = MagicMock()
+        manager.emit = MagicMock()
+        manager.get_cursor = MagicMock(return_value=None)
+        manager._provider_for = MagicMock(return_value=provider)
+        pipe = MagicMock(pipeid="bronze.ingest")
+        pipe.name = "bronze.ingest"
+
+        df, cursor = manager._read_changes(self._entity(), pipe)
+
+        assert df is not None and cursor is None
+        manager.logger.warning.assert_not_called()
+        warnings = [str(c.args[0]) for c in provider.logger.warning.call_args_list]
+        assert any("availableNow" in w for w in warnings)
