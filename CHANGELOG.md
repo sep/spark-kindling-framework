@@ -4,6 +4,8 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+## [0.14.8] - 2026-12-30
+
 ### Changed
 
 - **A watermarked batch read of an Event Hub entity now says how to read
