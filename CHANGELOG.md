@@ -4,6 +4,19 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- **SDP/Lakeflow: `cluster_columns=["auto"]` requests automatic liquid
+  clustering** (#258). The declarative path passed the sentinel through as
+  `cluster_by=["auto"]`, clustering on a column named `auto`. On Databricks
+  (`engine="databricks_sdp"`) it now declares the table with
+  `cluster_by_auto=True`. Declaration fails early with a clear issue when the
+  OSS `sdp` engine is asked for it (`auto_clustering_not_supported`), when
+  `auto` is combined with `partition_columns`
+  (`conflicting_partition_and_cluster_columns`), or when it is mixed with named
+  columns (`invalid_auto_cluster_columns`). Named cluster columns are
+  unchanged. SDP extension 0.14.4.
+
 ## [0.14.8] - 2026-12-30
 
 ### Changed

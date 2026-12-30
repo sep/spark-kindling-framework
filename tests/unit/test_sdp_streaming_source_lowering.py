@@ -285,3 +285,23 @@ def test_streaming_source_lowering_adds_no_imperative_streaming_lifecycle_calls(
     assert "checkpointLocation" not in text
     assert "_jvm" not in text
     assert "_jsc" not in text
+
+
+def test_streaming_table_takes_automatic_liquid_clustering():
+    provider = FakeStreamingProvider()
+    entities, pipes = streaming_graph()
+    entities["silver.telemetry"] = make_entity("silver.telemetry", cluster_columns=["auto"])
+    dp = FakeLakeflowDp()
+    engine = DatabricksSdpEngine(
+        entities,
+        pipes,
+        dp_module=dp,
+        provider_resolver=provider_resolver(provider),
+        provider_stream_resolver=lambda _spark, entity_id: f"stream:{entity_id}",
+    )
+
+    engine.declare_pipeline(engine.build_plan())
+
+    table_kwargs = dp.streaming_tables["silver_telemetry"]
+    assert table_kwargs["cluster_by_auto"] is True
+    assert "cluster_by" not in table_kwargs

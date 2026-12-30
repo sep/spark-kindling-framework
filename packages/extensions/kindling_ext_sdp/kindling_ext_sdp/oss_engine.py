@@ -196,7 +196,8 @@ class OssSdpEngine(DeclarationEngine):
     def _declaration_kwargs(self, dataset: DatasetDeclaration) -> dict:
         """Entity metadata → the OSS decorator surface (Spark 4.1 keywords:
         name, comment, table_properties, partition_cols, cluster_by,
-        schema). Empty values are omitted rather than passed as empties."""
+        schema; plus Lakeflow's cluster_by_auto). Empty values are omitted
+        rather than passed as empties."""
         kwargs: dict = {"name": self.dataset_name(dataset.name)}
         if dataset.comment:
             kwargs["comment"] = dataset.comment
@@ -204,7 +205,11 @@ class OssSdpEngine(DeclarationEngine):
             kwargs["table_properties"] = dict(dataset.table_properties)
         if dataset.partition_columns:
             kwargs["partition_cols"] = list(dataset.partition_columns)
-        if dataset.cluster_columns:
+        if dataset.cluster_by_auto:
+            # Lakeflow-only keyword; validation allows it only on targets
+            # with SdpFeature.AUTO_CLUSTERING.
+            kwargs["cluster_by_auto"] = True
+        elif dataset.cluster_columns:
             kwargs["cluster_by"] = list(dataset.cluster_columns)
         if dataset.schema is not None:
             kwargs["schema"] = self._declared_schema(dataset)
