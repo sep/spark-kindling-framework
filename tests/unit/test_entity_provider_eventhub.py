@@ -1146,3 +1146,42 @@ class TestEventHubDeclarableStreamingSourceSpec:
         kafka_config = provider._build_kafka_config(config, streaming=True)
 
         assert DECLARATIVE_SOURCE_OPTION not in kafka_config
+
+
+class TestWatermarkedBatchRead:
+    """A watermarked batch read would reread the whole retained backlog on
+    every run, so it is rejected with a pointer to an availableNow stream."""
+
+    def _entity(self):
+        return _entity(
+            {
+                "provider_type": "eventhub",
+                "provider.eventhub.connectionString": _connection_string(),
+                "provider.eventhub.name": "my-hub",
+                "provider.startingPosition": "earliest",
+            }
+        )
+
+    @pytest.mark.parametrize("cursor", [None, '{"my-hub": {"0": 5}}'])
+    def test_rejected_before_reading(self, provider, cursor):
+        with pytest.raises(ValueError, match="availableNow") as excinfo:
+            provider.read_entity_changes(self._entity(), cursor)
+
+        assert "use_watermark" in str(excinfo.value)
+        provider.spark.read.format.assert_not_called()
+
+    def test_watermark_manager_does_not_fall_back_to_a_full_read(self, provider):
+        from kindling.watermarking import WatermarkManager
+
+        manager = WatermarkManager.__new__(WatermarkManager)
+        manager.logger = MagicMock()
+        manager.emit = MagicMock()
+        manager.get_cursor = MagicMock(return_value=None)
+        manager._provider_for = MagicMock(return_value=provider)
+        pipe = MagicMock(pipeid="bronze.ingest")
+        pipe.name = "bronze.ingest"
+
+        with pytest.raises(ValueError, match="availableNow"):
+            manager._read_changes(self._entity(), pipe)
+
+        provider.spark.read.format.assert_not_called()

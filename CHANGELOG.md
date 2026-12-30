@@ -4,6 +4,17 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+### Changed
+
+- **A watermarked batch read of an Event Hub entity now fails with an error
+  that points to `availableNow`.** Before, a batch pipe with `use_watermark`
+  logged a warning and read every event the Event Hub still retained, on every
+  run. A Kafka batch read cannot be bounded by a saved cursor, because it needs
+  a starting offset for every partition. To read only new events, run the pipe
+  as a stream with `start_pipe_stream(pipeid, options={"trigger":
+  {"availableNow": True}})`; its checkpoint records the position in every
+  partition. Batch pipes without `use_watermark` are unaffected.
+
 ### Fixed
 
 - **`StreamingOrchestrator.run()` no longer hangs at shutdown on Spark

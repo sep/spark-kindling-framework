@@ -20,6 +20,7 @@ from .entity_provider import (
     DECLARATIVE_SOURCE_OPTION,
     BaseEntityProvider,
     DeclarableStreamingSource,
+    IncrementalReadableEntityProvider,
     StreamableEntityProvider,
     StreamingSourceSpec,
 )
@@ -476,7 +477,10 @@ _PREPROCESS_MODES: Dict[str, Callable[..., DataFrame]] = {
 
 @GlobalInjector.singleton_autobind()
 class EventHubEntityProvider(
-    BaseEntityProvider, StreamableEntityProvider, DeclarableStreamingSource
+    BaseEntityProvider,
+    StreamableEntityProvider,
+    DeclarableStreamingSource,
+    IncrementalReadableEntityProvider,
 ):
     """
     Azure Event Hub entity provider (read-only batch and streaming operations).
@@ -590,6 +594,13 @@ class EventHubEntityProvider(
     timestampType (int).
 
     Use `.selectExpr("cast(body as string) as json")` to parse JSON payloads.
+
+    **Incremental reads:** a batch read returns every event the Event Hub
+    still retains, on every run. To read only new events, run a streaming
+    pipe with the availableNow trigger: Spark's checkpoint records the
+    position in every partition, and the query stops once it has caught up.
+    A watermarked batch read (a pipe with use_watermark) is rejected, because
+    it would read the whole retained backlog on every run.
     """
 
     TRANSPORT_AUTO = _TRANSPORT_AUTO
@@ -1000,6 +1011,29 @@ class EventHubEntityProvider(
                 include_traceback=True,
             )
             raise
+
+    def read_entity_changes(
+        self, entity_metadata: EntityMetadata, cursor: Optional[str]
+    ) -> "tuple[Optional[DataFrame], Optional[str]]":
+        """Reject a watermarked batch read; point to an availableNow stream.
+
+        A cursor-bounded Kafka batch read needs a starting offset for every
+        partition of the Event Hub, and a batch read cannot discover a
+        partition that holds no retained events. Without this method the
+        watermark framework falls back to a full read, which reads the whole
+        retained backlog on every run. A streaming pipe run with the
+        availableNow trigger reads only new events: Spark's checkpoint keeps
+        the position in every partition.
+        """
+        raise ValueError(
+            f"Event Hub entity '{entity_metadata.entityid}' cannot be read incrementally by "
+            "a batch pipe with use_watermark: a batch read returns every event the Event Hub "
+            "still retains, on every run. Read it with a streaming pipe run once to the end "
+            "instead: start_pipe_stream(pipeid, options={'trigger': {'availableNow': True}}). "
+            "Spark's checkpoint records the position in every partition, so each run reads "
+            "only new events. Turn use_watermark off to read the full retained backlog in a "
+            "batch pipe"
+        )
 
     def check_entity_exists(self, entity_metadata: EntityMetadata) -> bool:
         """
