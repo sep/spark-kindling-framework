@@ -4,6 +4,8 @@ All notable changes to spark-kindling are documented here.
 
 ## Unreleased
 
+## [0.14.9] - 2026-12-31
+
 ### Fixed
 
 - **SDP/Lakeflow: `cluster_columns=["auto"]` requests automatic liquid
