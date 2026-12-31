@@ -86,6 +86,25 @@ def _provider_type(entity) -> str:
     return str((entity.tags or {}).get("provider_type", "delta")).strip().lower()
 
 
+def _cluster_columns(entity) -> Tuple[str, ...]:
+    """An entity's cluster columns as a tuple; a bare string is one column."""
+    cols = getattr(entity, "cluster_columns", None) or ()
+    if isinstance(cols, str):
+        return (cols,)
+    return tuple(cols)
+
+
+def _is_auto_sentinel(column) -> bool:
+    return str(column).strip().lower() == "auto"
+
+
+def _requests_auto_clustering(entity) -> bool:
+    """True for ``cluster_columns=["auto"]`` (or ``"auto"``), the same
+    sentinel the runner's Delta provider recognizes."""
+    cols = _cluster_columns(entity)
+    return len(cols) == 1 and _is_auto_sentinel(cols[0])
+
+
 def _is_scd_tagged(entity) -> bool:
     """True when the entity carries SCD intent tags (`scd.type`)."""
     return bool(str((entity.tags or {}).get("scd.type", "")).strip())
@@ -247,6 +266,7 @@ class DeclarationEngine(ABC):
             issues.extend(self._validate_capabilities(pipe))
             issues.extend(self._validate_streaming_inputs(pipe, producers))
             issues.extend(self._validate_dataset_type(pipe, producers))
+            issues.extend(self._validate_clustering(pipe))
         return issues
 
     def _emitted_dataset_names(self, pipe) -> List[Tuple[str, str]]:
@@ -788,6 +808,58 @@ class DeclarationEngine(ABC):
             )
         return issues
 
+    def _validate_clustering(self, pipe) -> List[DeclarationIssue]:
+        """``cluster_columns=["auto"]`` asks for automatic liquid clustering.
+
+        It lowers to Lakeflow's ``cluster_by_auto=True``, which the OSS
+        decorators do not accept, and which cannot be combined with
+        partitioning. Explicit cluster columns are passed through as
+        ``cluster_by`` unchanged.
+        """
+        entity = self.entity_registry.get_entity_definition(pipe.output_entity_id or "")
+        if entity is None:
+            return []
+        cols = _cluster_columns(entity)
+        if not any(_is_auto_sentinel(col) for col in cols):
+            return []
+
+        def issue(code: str, reason: str) -> DeclarationIssue:
+            return DeclarationIssue(pipe_id=pipe.pipeid, code=code, reason=reason)
+
+        output = pipe.output_entity_id
+        if not _requests_auto_clustering(entity):
+            return [
+                issue(
+                    "invalid_auto_cluster_columns",
+                    f"output entity '{output}' lists 'auto' among other cluster_columns "
+                    f"({', '.join(map(str, cols))}); use exactly ['auto'] to request "
+                    "automatic liquid clustering, or name the columns",
+                )
+            ]
+
+        issues: List[DeclarationIssue] = []
+        if not self.capabilities.supports(SdpFeature.AUTO_CLUSTERING):
+            issues.append(
+                issue(
+                    "auto_clustering_not_supported",
+                    f"output entity '{output}' requests automatic liquid clustering "
+                    "(cluster_columns=['auto']), which declaration target "
+                    f"'{self.capabilities.engine_name}' does not support; declare against "
+                    "Databricks Lakeflow (engine='databricks_sdp') or name the cluster columns",
+                )
+            )
+        if entity.partition_columns:
+            issues.append(
+                issue(
+                    "conflicting_partition_and_cluster_columns",
+                    f"output entity '{output}' requests automatic liquid clustering "
+                    "(cluster_columns=['auto']) and also declares partition_columns "
+                    f"({', '.join(map(str, entity.partition_columns))}); liquid clustering "
+                    "cannot be combined with partitioning, so remove one of them",
+                )
+            )
+        return issues
+
     def _validate_dataset_type(self, pipe, producers: Dict[str, str]) -> List[DeclarationIssue]:
         streaming_driving = self._streams_a_driving_input(pipe, producers)
         try:
@@ -834,6 +906,7 @@ class DeclarationEngine(ABC):
         inputs = self._classify(pipe, producers)
         streamed_external = tuple(self._streamed_external_input_ids(pipe))
         streaming_driving = self._streams_a_driving_input(pipe, producers)
+        cluster_by_auto = _requests_auto_clustering(entity)
         return DatasetDeclaration(
             name=pipe.output_entity_id,
             dataset_type=self._select_dataset_type(pipe, streaming_driving=streaming_driving),
@@ -841,7 +914,8 @@ class DeclarationEngine(ABC):
             pipe_id=pipe.pipeid,
             inputs=inputs,
             partition_columns=tuple(entity.partition_columns or ()),
-            cluster_columns=tuple(entity.cluster_columns or ()),
+            cluster_columns=() if cluster_by_auto else _cluster_columns(entity),
+            cluster_by_auto=cluster_by_auto,
             tags=tags,
             comment=tags.get("comment"),
             schema=getattr(entity, "schema", None),

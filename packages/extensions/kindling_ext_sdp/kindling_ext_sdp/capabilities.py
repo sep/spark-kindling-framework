@@ -36,6 +36,10 @@ class SdpFeature(str, Enum):
     INCREMENTAL_MV_REFRESH = "incremental_mv_refresh"
     # Provider-owned streaming source lowering to streaming table + append flow.
     STREAMING_SOURCE_LOWERING = "streaming_source_lowering"
+    # Automatic liquid clustering (cluster_by_auto=True): the engine picks
+    # and evolves the clustering keys. Databricks only; the OSS decorators
+    # have no cluster_by_auto keyword.
+    AUTO_CLUSTERING = "auto_clustering"
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,7 @@ DATABRICKS_SDP = CapabilitySet(
             SdpFeature.AUTO_CDC,
             SdpFeature.INCREMENTAL_MV_REFRESH,
             SdpFeature.STREAMING_SOURCE_LOWERING,
+            SdpFeature.AUTO_CLUSTERING,
         }
     ),
 )
@@ -89,3 +94,8 @@ def supports_incremental_mv_refresh(capabilities: CapabilitySet) -> bool:
 def supports_streaming_source_lowering(capabilities: CapabilitySet) -> bool:
     """Check if the target supports provider-owned streaming-source lowering."""
     return capabilities.supports(SdpFeature.STREAMING_SOURCE_LOWERING)
+
+
+def supports_auto_clustering(capabilities: CapabilitySet) -> bool:
+    """Check if the target supports automatic liquid clustering."""
+    return capabilities.supports(SdpFeature.AUTO_CLUSTERING)

@@ -128,6 +128,11 @@ class DatasetDeclaration:
     # --- entity metadata passthrough ---
     partition_columns: Tuple[str, ...] = ()
     cluster_columns: Tuple[str, ...] = ()
+    #: The entity asked for automatic liquid clustering
+    #: (``cluster_columns=["auto"]``). Set only after validation, which
+    #: allows it on targets with ``SdpFeature.AUTO_CLUSTERING`` and without
+    #: partition columns; ``cluster_columns`` is then empty.
+    cluster_by_auto: bool = False
     tags: Dict[str, str] = field(default_factory=dict)
     comment: Optional[str] = None
     #: The entity's declared schema, passed through opaquely (a pyspark

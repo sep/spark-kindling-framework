@@ -1,6 +1,10 @@
 # Auto Liquid Clustering in the SDP/Lakeflow Declarative Path
 
-**Status:** Proposed. No framework code changes made yet.
+**Status:** Implemented (kindling-ext-sdp 0.14.4, #258). One deviation from
+the recommendation below: `conflicting_partition_and_cluster_columns` is
+raised only for `cluster_columns=["auto"]`. Named cluster columns combined
+with `partition_columns` still emit both keywords, as before, so existing
+declarations are unchanged.
 **Created:** 2026-08-21
 **Related:** `declarative_pipelines_engine.md` (the SDP declaration engine
 and OSS emitter this proposal extends), `docs/contributing/entity_providers.md`

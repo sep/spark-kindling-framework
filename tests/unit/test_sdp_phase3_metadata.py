@@ -16,6 +16,7 @@ from kindling.data_entities import EntityMetadata
 from kindling.data_pipes import PipeMetadata
 from kindling_ext_databricks import DatabricksSdpEngine, engine_extension
 from kindling_ext_sdp import OssSdpEngine
+from kindling_ext_sdp.declaration_plan import DeclarationValidationError
 
 # --------------------------------------------------------------------- #
 # Fixtures                                                               #
@@ -262,3 +263,74 @@ class TestDatabricksEngineExtension:
         assert engine_extension().declare_pipeline(["p1"]) == "plan"
         assert received["engine_factory"] is DatabricksSdpEngine
         assert received["pipe_ids"] == ["p1"]
+
+
+# --------------------------------------------------------------------- #
+# Automatic liquid clustering: cluster_columns=["auto"]                  #
+# --------------------------------------------------------------------- #
+
+
+def _issue_codes(engine):
+    with pytest.raises(DeclarationValidationError) as excinfo:
+        engine.build_plan()
+    return [issue.code for issue in excinfo.value.issues]
+
+
+class TestAutoClustering:
+    @pytest.mark.parametrize("cluster_columns", [["auto"], ["AUTO"], "auto"])
+    def test_databricks_lowers_auto_to_cluster_by_auto(self, cluster_columns):
+        entities, pipes = single_pipe_graph(entity_overrides={"cluster_columns": cluster_columns})
+        dp = FakeDpModule(lakeflow=True)
+        # The arguments kindling_ext_sdp.bootstrap.declare_pipeline passes the
+        # engine factory: no capabilities, so the adapter's own default applies.
+        engine = DatabricksSdpEngine(
+            entities, pipes, engine_config={}, dp_module=dp, dataset_naming="normalized"
+        )
+
+        plan = engine.build_plan()
+        engine.declare_pipeline(plan)
+
+        assert plan.datasets[0].cluster_by_auto is True
+        assert plan.datasets[0].cluster_columns == ()
+        kwargs, _ = dp.declared["silver_orders"]
+        assert kwargs["cluster_by_auto"] is True
+        assert "cluster_by" not in kwargs
+
+    def test_oss_rejects_auto_before_emitting(self):
+        entities, pipes = single_pipe_graph(entity_overrides={"cluster_columns": ["auto"]})
+        dp = FakeDpModule()
+        engine = OssSdpEngine(entities, pipes, dp_module=dp)
+
+        assert _issue_codes(engine) == ["auto_clustering_not_supported"]
+        assert dp.declared == {}
+
+    @pytest.mark.parametrize("engine_class", [OssSdpEngine, DatabricksSdpEngine])
+    def test_auto_mixed_with_columns_is_rejected(self, engine_class):
+        entities, pipes = single_pipe_graph(
+            entity_overrides={"cluster_columns": ["auto", "customer_id"]}
+        )
+        engine = engine_class(entities, pipes, dp_module=FakeDpModule(lakeflow=True))
+
+        assert _issue_codes(engine) == ["invalid_auto_cluster_columns"]
+
+    def test_auto_with_partition_columns_is_rejected(self):
+        entities, pipes = single_pipe_graph(
+            entity_overrides={"cluster_columns": ["auto"], "partition_columns": ["order_date"]}
+        )
+        engine = DatabricksSdpEngine(entities, pipes, dp_module=FakeDpModule(lakeflow=True))
+
+        assert _issue_codes(engine) == ["conflicting_partition_and_cluster_columns"]
+
+    @pytest.mark.parametrize("engine_class", [OssSdpEngine, DatabricksSdpEngine])
+    def test_named_cluster_columns_pass_through_unchanged(self, engine_class):
+        entities, pipes = single_pipe_graph(
+            entity_overrides={"cluster_columns": ["customer_id", "order_date"]}
+        )
+        dp = FakeDpModule(lakeflow=True)
+        engine = engine_class(entities, pipes, dp_module=dp)
+
+        engine.declare_pipeline(engine.build_plan())
+
+        kwargs, _ = dp.declared["silver_orders"]
+        assert kwargs["cluster_by"] == ["customer_id", "order_date"]
+        assert "cluster_by_auto" not in kwargs

@@ -469,6 +469,14 @@ Set `cluster_columns` on the entity definition instead of (or instead of `partit
 
 When both `partition_columns` and `cluster_columns` are provided, `cluster_columns` takes precedence and a warning is logged.
 
+In the Lakeflow/SDP declarative path, `cluster_columns=["auto"]` becomes `cluster_by_auto=True` on Databricks (`engine="databricks_sdp"`). No feature flag is needed there, because Lakeflow applies it. Declaration validation reports:
+
+- `auto_clustering_not_supported` on the OSS `sdp` engine, whose decorators have no `cluster_by_auto` keyword;
+- `conflicting_partition_and_cluster_columns` when `auto` is combined with `partition_columns`, which liquid clustering does not allow;
+- `invalid_auto_cluster_columns` when `auto` is mixed with named columns.
+
+Named cluster columns pass through as `cluster_by` on both engines.
+
 ## Best Practices
 
 1. **Use Merge Operations**: Prefer merge operations over appends for upsert scenarios.
